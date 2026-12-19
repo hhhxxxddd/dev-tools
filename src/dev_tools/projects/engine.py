@@ -17,7 +17,14 @@ from .diagnostics import diagnostic, enrich, error_diagnostics, recovery_progres
 from .drivers import install_spring_artifact, run_compose, spring_classpath
 from .execution import Executor
 from .health import connection_failure, http_probe
-from .lifecycle import ServiceSelection, ServiceStartup, restoration_plan, start_selection
+from .lifecycle import (
+    ServiceSelection,
+    ServiceStartup,
+    dependents,
+    restoration_plan,
+    selected_services,
+    start_selection,
+)
 from .logfiles import read_logs
 from .maintenance import LOCKFILES, atomic_write, clean_venv_task, discovery_plan
 from .models import ProjectBinding, ProjectError, ProjectSpec, dependency_order, within
@@ -133,6 +140,7 @@ class ProjectEngine:
             recovery.setdefault("started_at", time.time())
             recovery["updated_at"] = time.time()
             if recovery.get("error"):
+                updates.setdefault("last_failure_at", recovery["updated_at"])
                 recovery["last_failure"] = recovery.get("diagnostics") or error_diagnostics(
                     detail=recovery.get("error_detail")
                 )
@@ -184,10 +192,25 @@ class ProjectEngine:
     def intent(self) -> dict:
         return read_json(self.binding.state / "intent.json")
 
-    def set_intent(self, *, running: bool, selected=None) -> dict:
-        intent = {"running": running, "selected": selected, "token": uuid.uuid4().hex}
-        write_json(self.binding.state / "intent.json", intent)
-        return intent
+    def set_intent(self, *, running: bool, selected=None, expected=None) -> dict:
+        # stop publishes cancellation without waiting for the project operation lock.
+        with operation_lock(self.binding.state / "intent", timeout=2):
+            if expected is not None and self.intent() != expected:
+                raise ProjectError(message("project stopped during maintenance"))
+            intent = {"running": running, "selected": selected, "token": uuid.uuid4().hex}
+            write_json(self.binding.state / "intent.json", intent)
+            return intent
+
+    def _reconcile_intent(self, token):
+        with operation_lock(self.binding.state / "intent", timeout=2):
+            intent = self.intent()
+            self._check_intent(token)
+            selected = selected_services(self.spec, intent)
+            if selected is not None and list(selected) != intent["selected"]:
+                # Retain the generation so existing monitors and stop signals stay valid.
+                intent["selected"] = list(selected)
+                write_json(self.binding.state / "intent.json", intent)
+            return intent
 
     def _set_spec(self, spec: ProjectSpec) -> None:
         self.spec = spec
@@ -247,7 +270,7 @@ class ProjectEngine:
             "restart_count": worker.get("restart_count"),
         }
 
-    def status(self) -> dict:
+    def status(self, *, listing=False) -> dict:
         known = self.backend.known_workers()
         names = tuple(dict.fromkeys([*self.spec.service_order(), *known]))
         phases = self.backend.phases(names)
@@ -256,31 +279,55 @@ class ProjectEngine:
             for name in self.spec.service_order()
         }
         intent = self.intent()
-        required = ServiceSelection.resolve(
-            self.spec,
-            tuple(intent["selected"])
-            if intent.get("running") and intent.get("selected") is not None
-            else None,
-        ).required
+        selection = ServiceSelection.resolve(self.spec, selected_services(self.spec, intent))
+        required = selection.required
         for name, value in services.items():
             value["required"] = name in required
         workers = {name: phases[name] for name in known if name.startswith("__")}
         state = self.state()
         recovery = state.get("recovery")
-        prepared = state.get("prepared_revision") == fingerprint(self.binding)
+        observation = None
+        if (
+            listing
+            and intent.get("running")
+            and workers.get("__sync", {}).get("phase") == "running"
+        ):
+            from .monitoring import recent_observation
+
+            observation = recent_observation(self)
+        revision = (
+            observation[1]
+            if observation and not observation[0].get("busy")
+            else fingerprint(self.binding)
+        )
+        prepared = state.get("prepared_revision") == revision
         expected = ({"__sync"} if self.binding.source != self.binding.workspace else set()) | {
             "__watch"
         }
         ready = (
-            bool(services)
+            bool(selection.names)
             and prepared
             and not recovery
             and all(services[name]["ready"] for name in required)
             and all(workers.get(name, {}).get("phase") == "running" for name in expected)
         )
         health = None if any(services[name]["health"] == "unknown" for name in required) else ready
+        failures = [state.get("last_failure_at")]
+        for worker in phases.values():
+            failures.append((worker.get("last_failure") or {}).get("at"))
+            if worker.get("phase") == "failed" and worker.get("exit_code") is not None:
+                failures.append(worker.get("updated_at"))
         return enrich(
             {
+                **(
+                    {"selection_empty": True}
+                    if intent.get("running") and not selection.names
+                    else {}
+                ),
+                "last_started_at": state.get("last_started_at"),
+                "last_failure_at": max(
+                    (v for v in failures if type(v) in (float, int)), default=None
+                ),
                 "schema_version": CLI_SCHEMA_VERSION,
                 "action": "status",
                 "name": self.binding.name,
@@ -414,8 +461,12 @@ class ProjectEngine:
         except (ProjectError, OSError, KeyboardInterrupt) as exc:
             self.save(recovery=startup.rollback(exc))
             raise
+        if result.optional_failures:
+            self.save(last_failure_at=time.time())
         if report_optional_errors:
             result.raise_for_failures()
+        if infrastructure and not result.optional_failures:
+            self.save(last_started_at=time.time())
 
     def _start_monitors(self, started, intent_token, monitors):
         workers = []
@@ -514,10 +565,15 @@ class ProjectEngine:
     ) -> None:
         from ..progress import stage
         from .build_freshness import build_inputs
+        from .impact import maintenance_services
 
         self._validate_plan(plan)
-        recovery = self.state().get("recovery") or {}
+        state = self.state()
+        recovery = state.get("recovery") or {}
+        affected = maintenance_services(plan, state) if preserve_watch and not structural else None
         active = tuple(dict.fromkeys([*self._active(), *recovery.get("restore_workers", [])]))
+        if affected is not None:
+            active = tuple(name for name in active if name in affected)
         completed = []
         revision = plan.revision
         self.save(
@@ -579,7 +635,8 @@ class ProjectEngine:
                     revision = self._resolve_dependencies(plan, revision, intent_token)
             with stage("Prepare service artifacts"):
                 for service in self.spec.services.values():
-                    install_spring_artifact(self.executor, service)
+                    if affected is None or service.name in affected:
+                        install_spring_artifact(self.executor, service)
             selected = plan.tasks if structural else plan.pending_tasks
             if structural:
                 selected = self.spec.task_order(
@@ -606,6 +663,8 @@ class ProjectEngine:
                 )
             for service in self.spec.services.values():
                 self._check_intent(intent_token)
+                if affected is not None and service.name not in affected:
+                    continue
                 if service.driver == "compose":
                     options = service.options.get("compose", {})
                     if options.get("pull", False):
@@ -613,7 +672,8 @@ class ProjectEngine:
                     if options.get("build", True):
                         run_compose(self.executor, service, "build")
                 spring_classpath(self.binding, self.backend, service, reload=structural)
-            if revision != fingerprint(self.binding, spec=self.spec):
+            metadata = {}
+            if revision != fingerprint(self.binding, spec=self.spec, metadata=metadata):
                 raise ProjectError(message("project declarations changed during preparation tasks"))
             completed_builds = {
                 item.service for item in self.spec.builds if item.structural_task in completed
@@ -627,6 +687,7 @@ class ProjectEngine:
             declarations, installations = preparation_revisions(self.spec, self.binding, plan.tasks)
             self.save(
                 prepared_revision=revision,
+                prepared_metadata=metadata,
                 dependency_revisions=declarations,
                 task_revisions=installations,
                 runtime_versions=list(plan.runtime_versions),
@@ -635,10 +696,16 @@ class ProjectEngine:
                 maintenance_error=None,
             )
             if restore:
-                restoration = restoration_plan(self.spec, self.intent(), active)
+                restoration = restoration_plan(
+                    self.spec, self._reconcile_intent(intent_token), active
+                )
                 if restoration is not None:
                     self._start(
-                        restoration.names,
+                        tuple(
+                            name
+                            for name in restoration.names
+                            if affected is None or name in affected
+                        ),
                         infrastructure=restoration.infrastructure,
                         intent_token=restoration.intent_token,
                         report_optional_errors=False,
@@ -684,6 +751,7 @@ class ProjectEngine:
                 recovery = self.state().get("recovery")
                 self.save(
                     maintenance_error=error_detail(exc),
+                    last_failure_at=time.time(),
                     **(
                         {"recovery": {**recovery, "next_retry_at": time.time() + 30}}
                         if recovery
@@ -692,14 +760,19 @@ class ProjectEngine:
                 )
                 raise
 
-    def _prepare_for_start(self, plan, token):
-        if (
-            self.state().get("recovery")
-            or self.state().get("prepared_revision") != plan.revision
+    def _needs_preparation(self, plan):
+        state = self.state()
+        return (
+            state.get("recovery")
+            or state.get("maintenance_error")
+            or state.get("prepared_revision") != plan.revision
             or plan.pending_tasks
             or plan.runtime_install
             or plan.configuration_update
-        ):
+        )
+
+    def _prepare_for_start(self, plan, token):
+        if self._needs_preparation(plan):
             self._prepare_locked(plan, restore=False, intent_token=token)
         else:
             self._set_spec(plan.spec)
@@ -713,6 +786,12 @@ class ProjectEngine:
             raise ProjectError(message("project sources changed during build; retry"))
 
     def start(self, selected: tuple[str, ...] | None = None) -> None:
+        self._launch(selected, restart=False)
+
+    def restart(self, service: str | None = None) -> None:
+        self._launch((service,) if service is not None else None, restart=True)
+
+    def _launch(self, selected, *, restart: bool) -> None:
         from ..progress import stage
         from ..runtimes.platforms.layout import storage
 
@@ -726,16 +805,19 @@ class ProjectEngine:
         self.backend.require_control()
         with operation_lock(self.binding.state, timeout=15):
             previous = self.intent()
-            active = tuple(name for name in self._active() if name in self.spec.services)
+            workers = self._active()
             with stage("Analyze declarations and dependency changes"):
                 plan = self.plan()
                 self._validate_plan(plan)
             graph = {name: service.depends_on for name, service in plan.spec.services.items()}
+            active = tuple(name for name in workers if name in graph)
+            targeted = restart and selected is not None
+            whole_restart = restart and not targeted and previous.get("running")
+            if whole_restart:
+                selected = selected_services(plan.spec, previous)
             names = dependency_order(graph, selected)
             if not names:
                 raise ProjectError(message("no runtime services are declared"))
-            if self.intent() != previous:
-                raise ProjectError(message("project stopped during maintenance"))
             desired = (
                 None
                 if selected is None or previous.get("running") and previous.get("selected") is None
@@ -748,20 +830,42 @@ class ProjectEngine:
                     )
                 )
             )
-            intent = self.set_intent(running=True, selected=desired)
+            affected = dependents(plan.spec, selected) if targeted else None
+            if targeted and not self._needs_preparation(plan):
+                # Do not wait on unrelated unhealthy services during a scoped restart.
+                active = tuple(name for name in active if name in affected)
+            intent = self.set_intent(running=True, selected=desired, expected=previous)
             token = intent["token"]
-            with stage("Prepare project environment"):
-                self._prepare_for_start(plan, token)
-            names = start_selection(self.spec, selected, active).names
-            self._check_intent(token)
-            with stage("Synchronize native workspace and service artifacts"):
-                self.backend.sync(self.spec)
-                for name in names:
-                    spring_classpath(self.binding, self.backend, self.spec.services[name])
-            self._assert_build_fresh()
-            from .monitoring import git_snapshot
+            if whole_restart:
+                names = restoration_plan(plan.spec, intent, active).names
+            else:
+                names = start_selection(plan.spec, selected, active).names
+            try:
+                if restart:
+                    self._check_intent(token)
+                    self._stop(tuple(n for n in workers if affected is None or n in affected))
+                with stage("Prepare project environment"):
+                    self._prepare_for_start(plan, token)
+                self._check_intent(token)
+                with stage("Synchronize native workspace and service artifacts"):
+                    self.backend.sync(self.spec)
+                    for name in names:
+                        spring_classpath(self.binding, self.backend, self.spec.services[name])
+                self._assert_build_fresh()
+                from .monitoring import git_snapshot
 
-            self.save(git=git_snapshot(self.executor), last_project=self.spec.raw)
+                self.save(git=git_snapshot(self.executor), last_project=self.spec.raw)
+            except (ProjectError, OSError, KeyboardInterrupt) as exc:
+                if restart and not self.state().get("recovery"):
+                    self.save(
+                        recovery={
+                            "operation": "start",
+                            "error": str(exc),
+                            "error_detail": error_detail(exc),
+                            "restore_workers": list(names),
+                        }
+                    )
+                raise
             self._start(names, infrastructure=True, intent_token=token)
 
     def stop(self) -> None:
@@ -771,13 +875,12 @@ class ProjectEngine:
         with operation_lock(self.binding.state, timeout=15):
             self.set_intent(running=False)
             self._stop(tuple(dict.fromkeys([*self.backend.known_workers(), *self.spec.services])))
-            recovery = self.state().get("recovery")
-            if recovery:
-                self.save(recovery={**recovery, "restore_workers": []})
-
-    def restart(self) -> None:
-        self.stop()
-        self.start()
+            state = self.state()
+            if recovery := state.get("recovery"):
+                self.save(
+                    recovery={**recovery, "restore_workers": []},
+                    last_failure_at=state.get("last_failure_at"),
+                )
 
     def rebuild(
         self, *, service: str | None = None, kind: str = "branch", lock_timeout: float = 15
@@ -826,16 +929,7 @@ class ProjectEngine:
                     ]
                 )
             )
-            affected = set(active) if service is None else {service}
-            while True:
-                dependents = {
-                    name
-                    for name, item in self.spec.services.items()
-                    if affected.intersection(item.depends_on)
-                }
-                if dependents <= affected:
-                    break
-                affected.update(dependents)
+            affected = set(active) if service is None else dependents(self.spec, (service,))
             stop = tuple(name for name in active if name in affected) if kind != "source" else ()
             record = {
                 "operation": "build",
@@ -914,6 +1008,7 @@ class ProjectEngine:
                     )
                     self.save(
                         prepared_revision=plan.revision,
+                        prepared_metadata=plan.metadata,
                         dependency_revisions=declarations,
                         task_revisions=installations,
                         runtime_versions=list(plan.runtime_versions),

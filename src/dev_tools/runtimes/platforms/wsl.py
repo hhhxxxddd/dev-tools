@@ -269,6 +269,28 @@ class WslBackend(Backend):
         else:
             self._run(["systemctl", "start", self.unit(worker)])
 
+    def phases(self, workers: tuple[str, ...]) -> dict[str, dict]:
+        if not workers:
+            return {}
+        units = {self.unit(name): name for name in workers}
+        result = self._run(
+            ["systemctl", "show", "--property=Id,ActiveState", "--", *units],
+            check=False,
+            timeout=10,
+        )
+        activity = {}
+        for block in result.stdout.strip().split("\n\n"):
+            fields = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+            if fields.get("Id") in units and "ActiveState" in fields:
+                activity[units[fields["Id"]]] = fields["ActiveState"] in {
+                    "active",
+                    "reloading",
+                    "refreshing",
+                }
+        if result.returncode or len(activity) != len(units):
+            return super().phases(workers)
+        return {name: self._phase(name, active=activity[name]) for name in workers}
+
     def active(self, worker: str) -> bool:
         return (
             self._run(

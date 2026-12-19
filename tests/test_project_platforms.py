@@ -194,6 +194,57 @@ class NativePhaseTests(unittest.TestCase):
             )
 
 
+class ActivityTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "systemd adapter")
+    def test_unit_query_matches_names_not_order(self):
+        from dev_tools.runtimes.platforms.wsl import WslBackend
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            backend = WslBackend(ProjectBinding("demo", "wsl", root, root, root))
+            for name in ("api", "web"):
+                write_json(root / "workers" / f"{name}.json", {"phase": "running"})
+            response = SimpleNamespace(
+                returncode=0,
+                stdout=f"Id={backend.unit('web')}\nActiveState=inactive\n\nId={backend.unit('api')}\nActiveState=active\n",
+            )
+            with patch.object(backend, "_run", return_value=response) as run:
+                phases = backend.phases(("api", "web"))
+            run.assert_called_once()
+            self.assertEqual(phases["api"]["phase"], "running")
+            self.assertEqual(phases["web"]["phase"], "failed")
+            with (
+                patch.object(backend, "_run", return_value=response),
+                patch.object(backend, "active", return_value=True) as active,
+            ):
+                backend.phases(("api", "web", "other"))
+                self.assertEqual(active.call_count, 3)
+
+    @unittest.skipUnless(os.name == "nt", "Windows process identity")
+    def test_native_query_matches_utc_ticks_exactly(self):
+        from dev_tools.runtimes.platforms.windows_job import worker_activity
+
+        pid = os.getpid()
+        ticks = int(
+            subprocess.check_output(
+                [
+                    "pwsh",
+                    "-NoProfile",
+                    "-Command",
+                    f"(Get-Process -Id {pid}).StartTime.ToUniversalTime().Ticks",
+                ]
+            )
+        )
+        result = worker_activity(
+            {
+                "api": {"pid": pid, "start_ticks": ticks},
+                "stale": {"pid": pid, "start_ticks": ticks + 1},
+                "absent": {},
+            }
+        )
+        self.assertEqual(result, {"api": True, "stale": False, "absent": False})
+
+
 class WindowsAdapterTests(unittest.TestCase):
     def test_status_batches_process_queries_and_keeps_dead_worker_diagnostics(self):
         from dev_tools.runtimes.platforms.windows import WindowsBackend
@@ -205,9 +256,12 @@ class WindowsAdapterTests(unittest.TestCase):
             (binding.state / "native").mkdir(parents=True)
             write_json(binding.state / "workers/api.json", {"phase": "running", "pid": 100})
             write_json(binding.state / "workers/web.json", {"phase": "running", "pid": 200})
-            with patch.object(
-                backend, "_native", return_value={"api": True, "web": False}
-            ) as query:
+            with (
+                patch.object(backend, "_native", return_value={"api": True, "web": False}) as query,
+                patch(
+                    "dev_tools.runtimes.platforms.windows_job.worker_activity", side_effect=OSError
+                ),
+            ):
                 phases = backend.phases(("api", "web", "__watch"))
             query.assert_called_once_with("query", binding.state / "native")
             self.assertEqual(phases["api"]["phase"], "running")

@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · **English**
 
-[![License MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE) [![Windows](https://img.shields.io/badge/Windows-11-blue)](docs/installation.en.md) [![WSL Ubuntu](https://img.shields.io/badge/WSL-Ubuntu-brightgreen)](docs/installation.en.md) [![Python 3.14](https://img.shields.io/badge/Python-3.14-blue)](docs/installation.en.md) [![Version 0.5.8](https://img.shields.io/badge/Version-0.5.8-blue)](CHANGELOG.md)
+[![License MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE) [![Windows](https://img.shields.io/badge/Windows-11-blue)](docs/installation.en.md) [![WSL Ubuntu](https://img.shields.io/badge/WSL-Ubuntu-brightgreen)](docs/installation.en.md) [![Python 3.14](https://img.shields.io/badge/Python-3.14-blue)](docs/installation.en.md) [![Version 0.5.9](https://img.shields.io/badge/Version-0.5.9-blue)](CHANGELOG.md)
 
 Hot deployment and live updates for development projects on Windows and WSL.
 
@@ -96,6 +96,7 @@ Supports mixed-language projects and declared workspaces and modules. See [proje
 | --- | --- |
 | `dev-tools list --all` | List projects, ports and status in Windows and WSL |
 | `dev-tools check my-app` | Inspect the preparation plan and blockers read-only |
+| `dev-tools restart my-app --service api -e wsl` | Restart api and its running dependents in WSL |
 | `dev-tools status my-app -e wsl` | Inspect WSL project services and health |
 | `dev-tools logs my-app api -e wsl --follow` | Follow the api service log of the selected project |
 | `dev-tools stop my-app` | Stop services and automatic maintenance |

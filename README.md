@@ -2,7 +2,7 @@
 
 **简体中文** · [English](README.en.md)
 
-[![License MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE) [![Windows](https://img.shields.io/badge/Windows-11-blue)](docs/installation.md) [![WSL Ubuntu](https://img.shields.io/badge/WSL-Ubuntu-brightgreen)](docs/installation.md) [![Python 3.14](https://img.shields.io/badge/Python-3.14-blue)](docs/installation.md) [![Version 0.5.8](https://img.shields.io/badge/Version-0.5.8-blue)](CHANGELOG.md)
+[![License MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE) [![Windows](https://img.shields.io/badge/Windows-11-blue)](docs/installation.md) [![WSL Ubuntu](https://img.shields.io/badge/WSL-Ubuntu-brightgreen)](docs/installation.md) [![Python 3.14](https://img.shields.io/badge/Python-3.14-blue)](docs/installation.md) [![Version 0.5.9](https://img.shields.io/badge/Version-0.5.9-blue)](CHANGELOG.md)
 
 Windows / WSL 开发项目的热部署与热更新工具。
 
@@ -96,6 +96,7 @@ dev-tools start my-app -e win
 | --- | --- |
 | `dev-tools list --all` | 查看 Windows / WSL 两端项目、端口与状态 |
 | `dev-tools check my-app` | 只读检查准备计划和阻塞原因 |
+| `dev-tools restart my-app --service api -e wsl` | 重启 WSL 的 api 和运行中依赖它的服务 |
 | `dev-tools status my-app -e wsl` | 查看 WSL 项目的服务与健康状态 |
 | `dev-tools logs my-app api -e wsl --follow` | 持续查看指定项目的 api 服务日志 |
 | `dev-tools stop my-app` | 停止服务与自动维护 |

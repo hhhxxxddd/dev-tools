@@ -78,10 +78,13 @@ class ProjectDiscoveryPathsTests(unittest.TestCase):
             patch("dev_tools.projects.cli.project_columns", return_value={}),
         ):
             registry.return_value.names.return_value = ("damaged", "valid")
-            engine.side_effect = [
-                json.JSONDecodeError("Invalid JSON", "", 0),
-                SimpleNamespace(status=lambda: {"name": "valid", "ready": True}),
-            ]
+
+            def lookup(environment, name):
+                if name == "damaged":
+                    raise json.JSONDecodeError("Invalid JSON", "", 0)
+                return SimpleNamespace(status=lambda **kwargs: {"name": "valid", "ready": True})
+
+            engine.side_effect = lookup
             rows = list_projects("windows" if os.name == "nt" else "wsl")
         self.assertEqual([row["name"] for row in rows], ["damaged", "valid"])
         self.assertIn("error", rows[0])

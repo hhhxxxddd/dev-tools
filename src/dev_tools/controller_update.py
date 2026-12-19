@@ -161,6 +161,19 @@ def recover_controller():
     return restore_receipt(path)
 
 
+def _skip_cancelled(item):
+    item.update(restored=True, cancelled=True)
+    item.pop("error", None)
+    print(
+        warning(
+            t(
+                "Project intent changed during update; skipped restoration: {project}",
+                project=item["name"],
+            )
+        )
+    )
+
+
 def restore_receipt(path):
     path = Path(path)
     record = read_recovery(path)
@@ -178,17 +191,9 @@ def restore_receipt(path):
             engine = engine_for(native_environment(), name)
             engine.backend.require_control()
             with operation_lock(engine.binding.state, timeout=15):
-                if engine.intent().get("token") != item.get("stop_token"):
-                    item["restored"] = True
-                    item["cancelled"] = True
-                    print(
-                        warning(
-                            t(
-                                "Project intent changed during update; skipped restoration: {project}",
-                                project=name,
-                            )
-                        )
-                    )
+                paused = engine.intent()
+                if paused.get("token") != item.get("stop_token"):
+                    _skip_cancelled(item)
                     continue
                 workers = tuple(item["workers"])
                 services = tuple(worker for worker in workers if not worker.startswith("__"))
@@ -207,9 +212,17 @@ def restore_receipt(path):
                     )
                 engine._validate_plan(plan)
                 previous = item.get("intent", {})
-                intent = engine.set_intent(
-                    running=True, selected=previous.get("selected", list(services))
-                )
+                try:
+                    intent = engine.set_intent(
+                        running=True,
+                        selected=previous.get("selected", list(services)),
+                        expected=paused,
+                    )
+                except ProjectError:
+                    if engine.intent() == paused:
+                        raise
+                    _skip_cancelled(item)
+                    continue
                 # Remember only our token, so an external stop still cancels retries.
                 item["stop_token"] = intent["token"]
                 write_json(path, record)
@@ -302,7 +315,7 @@ class UpdateSession:
             item["paused"] = True
             write_json(self.path, self.record)
             try:
-                intent = engine.set_intent(running=False)
+                intent = engine.set_intent(running=False, expected=item["intent"])
                 item["stop_token"] = intent["token"]
                 write_json(self.path, self.record)
                 # Cancel maintenance before waiting for the lock held by a monitor.

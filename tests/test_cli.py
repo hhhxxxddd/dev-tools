@@ -24,6 +24,27 @@ from tests import test_project_engine as engine_fixture
 
 
 class CliTests(unittest.TestCase):
+    def test_action_help_uses_configured_language(self):
+        for command, chinese, english in (
+            ("start", "启动所选环境的全部项目", "Start all projects"),
+            ("restart", "重启指定服务", "Restart a service"),
+            ("self", "确认停止受影响项目", "Confirm stopping"),
+            ("upgrade", "确认停止受影响项目", "Confirm stopping"),
+        ):
+            for language in ("zh", "en"):
+                output = io.StringIO()
+                with (
+                    self.subTest(command=command, language=language),
+                    language_scope(language),
+                    contextlib.redirect_stdout(output),
+                    self.assertRaises(SystemExit) as result,
+                ):
+                    parser().parse_args([command, "-h"])
+                self.assertEqual(result.exception.code, 0)
+                self.assertIn(
+                    chinese if language == "zh" else english, " ".join(output.getvalue().split())
+                )
+
     def test_removed_command_forms_are_rejected(self):
         for arguments in (
             ["sync", "demo"],
@@ -274,14 +295,19 @@ class CliTests(unittest.TestCase):
 
         def invoke(as_json=False):
             output = io.StringIO()
-            engines = [SimpleNamespace(status=lambda value=value: value) for value in projects]
-            engines.append(
-                ProjectError(message("project is not registered: {name}", name="broken"))
-            )
+            engines = [
+                SimpleNamespace(status=lambda value=value, **kwargs: value) for value in projects
+            ]
+
+            def lookup(environment, name):
+                if name == "broken":
+                    raise ProjectError(message("project is not registered: {name}", name="broken"))
+                return engines[names.index(name)]
+
             with (
                 patch("dev_tools.projects.cli.Registry.names", return_value=names),
                 patch("dev_tools.projects.cli.project_columns", return_value={}),
-                patch("dev_tools.projects.cli.engine_for", side_effect=engines),
+                patch("dev_tools.projects.cli.engine_for", side_effect=lookup),
                 contextlib.redirect_stdout(output),
             ):
                 self.assertEqual(
@@ -323,7 +349,7 @@ class CliTests(unittest.TestCase):
                         {
                             key: value
                             for key, value in project.items()
-                            if key not in {"diagnostics", "summary"}
+                            if key not in {"diagnostics", "summary", "state"}
                         }
                         for project in payload["projects"][:-1]
                     ],

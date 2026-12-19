@@ -17,10 +17,8 @@ from .i18n import language_scope, message, render, t
 from .presentation import error, label, warning
 from .project_models import ScanResult
 from .projects.cli import add_commands
-from .projects.initialization import initialize
 from .projects.models import ProjectError, validate_name
 from .report import collect_report, render_report
-from .scanner import scan_project
 from .settings import SettingsError, config_command, load_settings, split_config
 from .ssh import add_commands as add_ssh_commands
 from .sysinfo import collect_sysinfo, print_sysinfo
@@ -87,6 +85,8 @@ def _payload(result: ScanResult, *, action: str, content: str | None = None) -> 
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
+    from .scanner import scan_project
+
     result = scan_project(args.path)
     if args.json:
         print(json.dumps(_payload(result, action="scan"), ensure_ascii=False, indent=2))
@@ -96,6 +96,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
 
 def cmd_init(args: argparse.Namespace) -> int:
+    from .projects.initialization import initialize
+
     payload, blocked = initialize(
         args.path,
         name=getattr(args, "name", None),

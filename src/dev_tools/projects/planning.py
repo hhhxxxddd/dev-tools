@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import tomllib
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -22,13 +23,47 @@ LOCKFILE_NAMES = frozenset(
 )
 
 
+def runtime_tools(item) -> set[str]:
+    tools = set(item.tools)
+    executable = item.command.argv[0] if item.command.argv else ""
+    manager = getattr(item, "manager", "") or executable
+    if manager in {"npm", "npx", "node", "pnpm", "yarn", "bun"}:
+        tools.add("node")
+        if manager in {"pnpm", "yarn", "bun", "npm"}:
+            tools.add(manager)
+    elif manager in {"uv", "pip", "python", "python3", "{python}", "{venv_python}"}:
+        tools.add("python")
+        if manager == "uv":
+            tools.add("uv")
+    elif manager in {"mvn", "maven", "{maven}", "java"}:
+        tools.update({"java", "maven"})
+    elif manager in {"cargo", "rustc"}:
+        tools.add("rust")
+    return tools
+
+
+def _tool_versions(content: bytes) -> dict | None:
+    try:
+        document = tomllib.loads(content.decode("utf-8-sig"))
+    except ValueError:
+        return None
+    tools = document.get("tools")
+    if (
+        document.keys() == {"tools"}
+        and isinstance(tools, dict)
+        and all(isinstance(v, str) for v in tools.values())
+    ):
+        return tools
+    return None
+
+
 def preparation_revisions(
-    spec: ProjectSpec, binding: ProjectBinding, tasks: tuple[str, ...]
+    spec: ProjectSpec, binding: ProjectBinding, tasks: tuple[str, ...], *, scope_tools: bool = True
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Hash each native preparation scope, without unrelated service configuration."""
     if current_inspection(binding.source) is None:
         with Inspection(binding.source, project=spec.raw, platform=binding.environment).activate():
-            return preparation_revisions(spec, binding, tasks)
+            return preparation_revisions(spec, binding, tasks, scope_tools=scope_tools)
     declarations, installations = {}, {}
     source = binding.source.resolve()
     for name in tasks:
@@ -72,8 +107,20 @@ def preparation_revisions(
             if path.is_file():
                 relative = path.relative_to(source).as_posix()
                 within(source, relative)
+                data = read_bytes(path)
+                if (
+                    scope_tools
+                    and spec.toolchain == "mise"
+                    and relative in {"mise.toml", ".mise.toml"}
+                ):
+                    versions = _tool_versions(data)
+                    used = runtime_tools(task)
+                    if versions is not None and used:
+                        data = json.dumps(
+                            {tool: versions.get(tool) for tool in used}, sort_keys=True
+                        ).encode()
                 base.update(relative.encode())
-                base.update(read_bytes(path))
+                base.update(data)
         for dependency in task.depends_on:
             base.update(declarations[dependency].encode())
         declarations[name] = base.hexdigest()
@@ -108,12 +155,15 @@ def fingerprint(
     spec: ProjectSpec | None = None,
     root=None,
     include_locks: bool = True,
+    metadata: dict | None = None,
 ) -> str:
     source = (root or binding.source).resolve()
     if current_inspection(source) is None:
         project = spec.raw if spec is not None else None
         with Inspection(source, project=project, platform=binding.environment).activate():
-            return fingerprint(binding, spec=spec, root=root, include_locks=include_locks)
+            return fingerprint(
+                binding, spec=spec, root=root, include_locks=include_locks, metadata=metadata
+            )
     digest = hashlib.sha256()
     names = {
         CONFIG_NAME,
@@ -148,16 +198,30 @@ def fingerprint(
     if not include_locks:
         names.difference_update(LOCKFILE_NAMES)
     paths = set(_find(source, names))
+    inspection = current_inspection(source)
     if (source / CONFIG_NAME).is_file():
         spec = spec or load_project(source, binding.environment)
-        for item in [*spec.tasks.values(), *spec.services.values()]:
-            directory = within(source, item.workdir)
-            paths.update(directory / name for name in names if (directory / name).is_file())
+        workdirs = dict.fromkeys(
+            item.workdir for item in (*spec.tasks.values(), *spec.services.values())
+        )
+        for relative in workdirs:
+            directory = within(source, relative)
+            # Inspection already enumerated all metadata names in declared scopes.
+            # Generated or invalid declarations may include additional directories.
+            if directory not in inspection.scopes or inspection.diagnostics:
+                paths.update(directory / name for name in names if (directory / name).is_file())
     for path in sorted(paths):
         if path.is_file():
             within(source, path.relative_to(source).as_posix())
-            digest.update(path.relative_to(source).as_posix().encode())
-            digest.update(read_bytes(path))
+            relative = path.relative_to(source).as_posix()
+            data = read_bytes(path)
+            digest.update(relative.encode())
+            digest.update(data)
+            if metadata is not None:
+                if relative in {"mise.toml", ".mise.toml"} and _tool_versions(data) is not None:
+                    metadata[relative] = "tools"
+                else:
+                    metadata[relative] = hashlib.sha256(data).hexdigest()
     return digest.hexdigest()
 
 
@@ -180,6 +244,7 @@ class PreparationPlan:
     scope: dict = field(default_factory=dict)
     warnings: tuple[str, ...] = ()
     stale_builds: tuple[str, ...] = ()
+    metadata: dict[str, str] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -314,9 +379,13 @@ def preparation_plan(
                 )
             )
     resolution_tasks = []
-    declarations, installations = preparation_revisions(spec, binding, tasks)
     previous_declarations = (state or {}).get("dependency_revisions", {})
     previous_installations = (state or {}).get("task_revisions", {})
+    # Compare like for like until a successful preparation saves scoped fingerprints.
+    legacy = bool(previous_installations) and "prepared_metadata" not in state
+    declarations, installations = preparation_revisions(
+        spec, binding, tasks, scope_tools=not legacy
+    )
     for name in tasks:
         task = spec.tasks[name]
         clean_venv_task(task, binding.workspace)
@@ -394,6 +463,7 @@ def preparation_plan(
                 unresolved.append(
                     message("system tool {name} is unavailable; declare it with mise", name=name)
                 )
+    metadata = {}
     return PreparationPlan(
         binding,
         spec,
@@ -403,7 +473,7 @@ def preparation_plan(
         requirements,
         tuple(artifacts),
         tuple(dict.fromkeys(unresolved)),
-        fingerprint(binding, spec=spec),
+        fingerprint(binding, spec=spec, metadata=metadata),
         tuple(resolution_tasks),
         discovery_baseline,
         configuration_update,
@@ -416,4 +486,5 @@ def preparation_plan(
         and (force or list(runtime_versions) != (state or {}).get("runtime_versions")),
         scan.scope,
         tuple(scan.warnings),
+        metadata=metadata,
     )

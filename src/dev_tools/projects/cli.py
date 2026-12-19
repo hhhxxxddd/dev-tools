@@ -5,6 +5,9 @@ import json
 import os
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from ..i18n import error_detail, message, render, t
@@ -16,13 +19,18 @@ from ..runtimes.platforms.locking import operation_lock
 from ..schemas import CLI_SCHEMA_VERSION
 from .config import load_project, parse_project
 from .diagnostics import describe, enrich, error_diagnostics, recovery_progress, summary
+from .diagnostics import project_state as _list_state
 from .drivers import remove_owned_tree
-from .engine import ProjectEngine
 from .models import ProjectError, validate_name
 from .registry import Registry, read_json
 
+if TYPE_CHECKING:
+    from .engine import ProjectEngine
+
 
 def engine_for(environment: str, name: str, *, allow_stale: bool = False) -> ProjectEngine:
+    from .engine import ProjectEngine
+
     binding = Registry(environment).load(name)
     try:
         spec = load_project(binding.source, environment)
@@ -99,18 +107,18 @@ def list_projects(environment: str, settings=None) -> list[dict]:
         if os.name == "nt" and environment == "wsl":
             from .access import windows_access
 
-            projects = windows_access(projects)
+            projects = windows_access(projects, listing=True)
         from .remote_evidence import remote_log_evidence
 
         projects = remote_log_evidence(projects, target, settings)
         return [enrich(project) for project in projects]
-    projects = []
-    for name in Registry(environment).names():
+
+    def collect(name):
         try:
             engine = engine_for(environment, name)
-            projects.append({**engine.status(), **project_columns(engine)})
-        except (ValueError, OSError) as exc:
-            projects.append(
+            return enrich({**engine.status(listing=True), **project_columns(engine)})
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            return enrich(
                 {
                     "name": name,
                     "environment": environment,
@@ -119,7 +127,12 @@ def list_projects(environment: str, settings=None) -> list[dict]:
                     "error_detail": error_detail(exc),
                 }
             )
-    return [enrich(project) for project in projects]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        jobs = [
+            pool.submit(copy_context().run, collect, name) for name in Registry(environment).names()
+        ]
+        return [job.result() for job in jobs]
 
 
 def project_columns(engine):
@@ -217,38 +230,6 @@ def start_all(environment, as_json):
         if not results:
             print(t("  暂无已注册项目。"))
     return 0 if payload["complete"] else 1
-
-
-def _list_state(project: dict) -> str:
-    if project.get("error") or project.get("error_detail"):
-        return "error"
-    if project.get("desired_running") is False and all(
-        service.get("phase") == "stopped" for service in project.get("services", {}).values()
-    ):
-        return "stopped"
-    if project.get("recovery") or project.get("maintenance_error"):
-        return "recovery-pending"
-    services = [
-        service for service in project.get("services", {}).values() if service.get("required", True)
-    ]
-    if not services and project.get("ready"):
-        return "running"
-    phases = {service["phase"] for service in services}
-    if not phases or phases == {"stopped"}:
-        return "stopped"
-    for phase in ("failed", "restarting", "starting"):
-        if phase in phases:
-            return phase
-    if any(service["health"] == "unhealthy" for service in services):
-        return "unhealthy"
-    access = project.get("windows_access", {}).get("state")
-    if access == "unreachable":
-        return "access-unavailable"
-    if access == "unknown":
-        return "access-unknown"
-    if phases == {"running"}:
-        return "running" if project["ready"] else "not-ready"
-    return "partially-running" if "running" in phases else "unknown"
 
 
 def emit_access(project: dict) -> None:
@@ -453,6 +434,8 @@ def emit_list_summaries(payload):
                         "health.probe_failed",
                         "process.exited",
                         "process.failed",
+                        "service.stopped",
+                        "monitor.stopped",
                         "service.not_ready",
                         "operation.failed",
                     }
@@ -500,6 +483,16 @@ def emit(payload: dict, as_json: bool) -> None:
         print(t("项目声明（TOML）："))
         print(render_toml(payload["project"]))
     if "services" in payload:
+        from datetime import datetime
+
+        print(t("  运行状态：{state}", state=status_label(_list_state(payload))))
+        for key, title in (
+            ("last_started_at", t("最近启动成功")),
+            ("last_failure_at", t("最近失败")),
+        ):
+            stamp = payload.get(key)
+            if type(stamp) in (int, float) and 0 < stamp < 253402214400:
+                print(f"  {title}  {datetime.fromtimestamp(stamp):%Y-%m-%d %H:%M:%S}")
         print(
             t(
                 "  准备有效：{prepared}；服务就绪：{ready}；健康检查：{value}",
@@ -523,9 +516,13 @@ def emit(payload: dict, as_json: bool) -> None:
         emit_access(payload)
         if payload.get("health_scope") == "wsl-local":
             print(t("Health scope: WSL local only; Windows localhost forwarding is not checked"))
-        if payload.get("maintenance_error") and not enrich(payload)["summary"]:
+        if (
+            payload.get("desired_running") is not False
+            and payload.get("maintenance_error")
+            and not enrich(payload)["summary"]
+        ):
             print(warning(t("自动维护待处理：{error}", error=render(payload["maintenance_error"]))))
-        if payload.get("recovery"):
+        if payload.get("recovery") and payload.get("desired_running") is not False:
             recovery = payload["recovery"]
             print(
                 warning(
@@ -621,9 +618,14 @@ def _run(args: argparse.Namespace) -> int:
             emit({**payload, "projects": list_projects(environment, settings)}, args.json)
             return 0
         projects, errors = [], []
-        for target in ("windows", "wsl"):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = {
+                target: pool.submit(copy_context().run, list_projects, target, settings)
+                for target in ("windows", "wsl")
+            }
+        for target, job in jobs.items():
             try:
-                projects.extend(list_projects(target, settings))
+                projects.extend(job.result())
             except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
                 from ..cli_errors import error_payload
 
@@ -685,7 +687,7 @@ def _run(args: argparse.Namespace) -> int:
         engine.stop()
     elif action == "restart":
         with progress_scope(args.name, enabled=not args.json), stage("Restart services"):
-            engine.restart()
+            engine.restart(args.service)
     elif action == "status":
         emit(engine.status(), args.json)
         return 0
@@ -801,11 +803,13 @@ def add_commands(commands) -> None:
                 action="store_true",
                 help=t("以 JSON 输出准备计划") if action == "check" else t("以 JSON 输出结果"),
             )
-        if action in {"start", "build"}:
+        if action in {"start", "restart", "build"}:
             command.add_argument(
                 "--service",
                 metavar=t("服务名"),
-                help=t("仅操作指定服务；启动时包含其依赖，省略时操作全部服务"),
+                help=t("重启指定服务和运行中的依赖方，省略时保留当前服务选择")
+                if action == "restart"
+                else t("仅操作指定服务；启动时包含其依赖，省略时操作全部服务"),
             )
         if action == "start":
             command.add_argument(

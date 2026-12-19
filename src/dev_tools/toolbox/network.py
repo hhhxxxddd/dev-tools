@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import http.client
 import json
 import os
+import select
 import socket
 import ssl
 import subprocess
@@ -128,7 +130,51 @@ def resolve(host: str, port: int, timeout: int) -> list:
     )[:16]
 
 
-def connect(addresses: list, timeout: int):
+class ProbeCancellation:
+    """Cancel a redundant loopback attempt without leaking a blocked reader."""
+
+    def __init__(self):
+        self.cancelled = threading.Event()
+        self.stream = None
+
+    def watch(self, stream):
+        self.stream = stream
+        if self.cancelled.is_set():
+            self.cancel()
+
+    def cancel(self):
+        self.cancelled.set()
+        stream = self.stream
+        if stream is not None:
+            try:
+                stream.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def connect(self, stream, address, deadline):
+        # shutdown() cannot interrupt a pending connect reliably on Windows.
+        stream.setblocking(False)
+        error = stream.connect_ex(address)
+        if error in {errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY, 10035}:
+            while not self.cancelled.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                _, writable, failed = select.select([], [stream], [stream], min(0.05, remaining))
+                if writable or failed:
+                    error = stream.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                    break
+        if self.cancelled.is_set():
+            raise InterruptedError
+        if error:
+            if error in {errno.ECONNREFUSED, 10061}:
+                raise ConnectionRefusedError
+            raise OSError(error, os.strerror(error))
+        stream.setblocking(True)
+        self.watch(stream)
+
+
+def connect(addresses: list, timeout: int, *, cancellation=None):
     deadline = time.monotonic() + timeout
     last = OSError()
     for family, address in addresses:
@@ -137,8 +183,11 @@ def connect(addresses: list, timeout: int):
             raise TimeoutError
         stream = socket.socket(family, socket.SOCK_STREAM)
         try:
-            stream.settimeout(remaining)
-            stream.connect(address)
+            if cancellation is None:
+                stream.settimeout(remaining)
+                stream.connect(address)
+            else:
+                cancellation.connect(stream, address, deadline)
             return stream
         except OSError as exc:
             last = exc
@@ -184,6 +233,7 @@ def check_target(
     *,
     addresses: list | None = None,
     http_method: str = "HEAD",
+    cancellation: ProbeCancellation | None = None,
 ) -> dict:
     stages = []
     value = {
@@ -248,8 +298,12 @@ def check_target(
             return value
 
         def tcp():
-            sock = connect(addresses, timeout)
-            return sock, {"peer": sock.getpeername()[0]}
+            sock = connect(addresses, timeout, cancellation=cancellation)
+            try:
+                return sock, {"peer": sock.getpeername()[0]}
+            except OSError:
+                sock.close()
+                raise
 
         stream, ok = stage("tcp", tcp)
         if not ok:
@@ -259,8 +313,17 @@ def check_target(
             def tls():
                 stream.settimeout(timeout)
                 wrapped = ssl.create_default_context().wrap_socket(
-                    stream, server_hostname=target.host
+                    stream,
+                    server_hostname=target.host,
+                    do_handshake_on_connect=cancellation is None,
                 )
+                if cancellation is not None:
+                    cancellation.watch(wrapped)
+                    try:
+                        wrapped.do_handshake()
+                    except BaseException:
+                        wrapped.close()
+                        raise
                 return wrapped, {"version": wrapped.version()}
 
             wrapped, ok = stage("tls", tls)

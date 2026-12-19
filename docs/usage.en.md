@@ -221,6 +221,21 @@ Reason summaries:
 }
 ```
 
+### Restarts and live update scope
+
+```powershell
+dev-tools restart my-app -e wsl
+dev-tools restart my-app --service web -e win
+```
+
+`restart` defaults to the current environment. It validates declarations, the preparation plan and service names before stopping anything. A failed validation leaves running services intact. Restarting an active project preserves its service selection and dependencies and leaves closed optional clients closed. After an explicit stop, a whole-project restart uses the default startup scope. `--service web` restarts web and its running dependents, starting missing upstream dependencies first. If full preparation is needed, other services may also stop briefly. Check `status` and logs after installation, build or startup failures.
+
+Automatic maintenance uses service declarations, `prepare` task references, working directories and dependencies to identify affected services. With separate frontend and backend directories, tasks and services, a frontend lockfile edit restarts only the frontend and its dependents. Changes to root mise files containing only simple tool version strings are scoped by tool use. Shared inputs, Compose, missing prior fingerprints, branch switches, pending recovery or unclear ownership can require full preparation. Manual `prepare` still runs the full plan. Queries ignore removed selections and subsequent preparation reconciles them.
+
+`list` and `status` distinguish explicit and unexpected stops, missing monitors, updates, recovery and pending recovery. For a missing monitor, inspect `status` and `logs my-app __watch`, plus `logs my-app __sync` on WSL. After checking the configuration, use `start` to restore the desired services and monitors. For automatic process retries enabled by the `restart` policy, repeated short runs double the wait from 1 second up to 30 seconds. Running for 60 seconds resets the delay.
+
+`list --all` queries both environments concurrently and displays Windows first. For active WSL projects, the list can reuse a declaration fingerprint from the same sync session for up to 6 seconds. A missing monitor, expired record or busy Git operation triggers recomputation. `status`, `check` and pre-execution validation always check fresh inputs.
+
 ### Native and cross-platform control
 
 WSL root and sudo environments can also use `-e win` to query, register and control Windows projects. When Linux PATH excludes Windows directories, PowerShell 7 is located from actual drive mounts; if needed, inbox Windows PowerShell reads Windows PATH and installation records without loading user profiles or changing system configuration. WSL root does not automatically obtain Windows administrator rights; hosts writes still request UAC when needed. Use `dev-tools hosts list -e win` (`hosts` is plural).
@@ -233,7 +248,7 @@ A summary list shows an unavailable environment in yellow and retains the other 
 
 The same Python worker handles dependencies, health, restart policies, monitoring and recovery on both platforms. Dependencies start and become ready first; stop reverses the graph. Failed startup rolls back newly started processes. Native process services without health probes have health unknown; Compose also checks container state and container-reported health.
 
-Running `dev-tools list -e wsl`, `dev-tools list --all` or `dev-tools status my-app -e wsl` from Windows also checks localhost access directly from Windows. IPv4 and IPv6 are probed separately so a timeout on one family cannot hide the other. Only running services with declared health ports are checked. Queries never start services, elevate, or change proxies, hosts, port forwarding or WSL configuration.
+Running `dev-tools list -e wsl`, `dev-tools list --all` or `dev-tools status my-app -e wsl` from Windows also checks localhost access directly from Windows. Once either address family succeeds, the list skips or cancels any unfinished attempt on the other family. Both failures are retained. `status` always includes full dual-stack diagnostics. Only running services with declared health ports are checked. Queries never start services, elevate, or change proxies, hosts, port forwarding or WSL configuration.
 
 A local `health.http` supplies the HTTP/HTTPS path. TCP checks for Spring, Vite, Next, Nuxt, Astro and common Python web commands also receive an HTTP check. Windows HTTP access probes use GET to support GET-only health endpoints; general `net check` still uses HEAD. Package scripts are read statically from `package.json`, preferring the native workspace and falling back to source when the workspace is unreadable, without executing scripts or elevating; unrecognized TCP services retain TCP checks. Probes read response headers only, without following redirects or reading response bodies. HTTP 401/404 proves reachability; 5xx and timeouts fail. Probes run concurrently with bounded timeouts, deduplicate targets within a query and ignore HTTP proxy environment variables.
 

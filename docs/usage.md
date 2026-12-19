@@ -221,6 +221,21 @@ dev-tools hosts restore
 }
 ```
 
+### 重启与热更新范围
+
+```powershell
+dev-tools restart my-app -e wsl
+dev-tools restart my-app --service web -e win
+```
+
+`restart` 默认在当前端执行。重启前校验项目声明、准备计划和服务名，校验失败保留正在运行的服务。运行中的项目保留原有服务选择及依赖，已关闭的可选客户端保持关闭。主动停止后重新执行整项目重启，按默认启动范围执行。`--service web` 重启 web 和运行中依赖它的服务，缺少的上游依赖会先启动。若项目还需要完整准备，其他服务也可能短暂停止。安装、构建或启动阶段失败时请查看 `status` 和日志。
+
+后台维护按服务声明、任务的 `prepare` 引用、工作目录和依赖关系确定影响范围。例如前后端使用独立目录、任务和服务时，前端锁文件变化只重启前端及其依赖方。仅含简单字符串版本的根 mise 变更按声明使用的工具处理。共享输入、Compose、旧状态缺少指纹、分支切换、待恢复操作或归属不明时可执行完整准备。手动 `prepare` 仍执行完整计划。移除服务后查询会忽略过期选择，下次准备时同步清理。
+
+`list` 和 `status` 区分主动停止、异常停止、监控异常、更新中、恢复中和待恢复。若监控未运行，先查看 `status` 和 `logs my-app __watch`，WSL 还可查看 `logs my-app __sync`。确认配置后用 `start` 恢复所需服务和监控。进程按 `restart` 策略自动重试时，连续短时退出的等待时间从 1 秒逐次加倍，最长 30 秒。连续运行 60 秒后重置。
+
+`list --all` 并发查询两端，按 Windows、WSL 顺序展示。运行中的 WSL 项目可复用同一轮同步监控最近 6 秒内的声明指纹。监控缺失、记录过期或 Git 忙碌时重新计算。`status`、`check` 和执行前校验始终重新检查。
+
 ### 原生与跨端控制
 
 WSL 的 root 或 sudo 环境也可使用 `-e win` 查询、注册和控制 Windows 项目。即使 Linux PATH 不含 Windows 目录，也会根据实际磁盘挂载定位 PowerShell 7；必要时通过 Windows 自带 PowerShell 只读查询 Windows PATH 和安装记录，不读取用户 profile 或改动系统配置。WSL root 不会自动获得 Windows 管理员权限，Windows hosts 写入仍按需请求 UAC。命令为 `dev-tools hosts list -e win`（`hosts` 为复数）。
@@ -233,7 +248,7 @@ WSL 的 root 或 sudo 环境也可使用 `-e win` 查询、注册和控制 Windo
 
 同一 Python worker 在两侧处理服务依赖、健康检查、重启、监控和恢复。依赖先启动并等待就绪，停止按相反顺序执行；启动失败回滚本次新增的进程。原生进程未声明健康检查时状态为 unknown；Compose 还会检查容器运行状态和容器报告的健康状态。
 
-从 Windows 执行 `dev-tools list -e wsl`、`dev-tools list --all` 或 `dev-tools status my-app -e wsl`，还会在 Windows 本机直连 localhost 检查服务访问。IPv4 和 IPv6 分别探测，避免一个地址族的超时掩盖另一个可用的地址族。只检查声明健康端口且正在运行的服务，不启动服务、不提权、不修改代理、hosts、端口转发或 WSL 配置。
+从 Windows 执行 `dev-tools list -e wsl`、`dev-tools list --all` 或 `dev-tools status my-app -e wsl`，还会在 Windows 本机直连 localhost 检查服务访问。列表确认任一地址族可达后会跳过或取消另一侧尚未完成的探测。两侧都失败时保留两份证据，`status` 始终提供完整的双栈诊断。只检查声明健康端口且正在运行的服务，不启动服务、不提权、不修改代理、hosts、端口转发或 WSL 配置。
 
 声明 `health.http` 时检查本地 HTTP/HTTPS 路径；TCP 健康检查对应 Spring、Vite、Next、Nuxt、Astro、常见 Python Web 命令时自动补 HTTP 检查。Windows 侧 HTTP 访问探测使用 GET，兼容仅支持 GET 的健康接口；通用 `net check` 仍使用 HEAD。包管理器脚本只静态读取 `package.json`，优先读取原生工作区，工作区不可读时回退源码目录，不执行脚本或提权；不能识别的 TCP 服务仍检查 TCP。探测仅读取响应头，不跟随重定向、不读取响应正文；401/404 仍表示 HTTP 链路可达，5xx 及超时显示异常。探测并行、有界超时，同一查询中的重复目标只检查一次，不受 HTTP 代理环境变量影响。
 

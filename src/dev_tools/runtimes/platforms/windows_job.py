@@ -56,6 +56,42 @@ class _ExtendedLimits(ctypes.Structure):
     ]
 
 
+def worker_activity(identities: dict[str, dict]) -> dict[str, bool]:
+    """Match .NET UTC ticks exactly, holding one process handle for both checks."""
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.GetProcessTimes.argtypes = [wintypes.HANDLE, *([ctypes.POINTER(ctypes.c_ulonglong)] * 4)]
+    kernel.GetProcessTimes.restype = wintypes.BOOL
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    activity = {}
+    for name, identity in identities.items():
+        activity[name] = False
+        pid = identity.get("pid")
+        if type(pid) is not int or not 0 < pid <= 0xFFFFFFFF:
+            continue
+        handle = kernel.OpenProcess(0x1000 | 0x100000, False, pid)  # QUERY_LIMITED | SYNCHRONIZE
+        if not handle:
+            if ctypes.get_last_error() == 87:  # ERROR_INVALID_PARAMETER: PID no longer exists
+                continue
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            timestamps = [ctypes.c_ulonglong() for _ in range(4)]
+            if not kernel.GetProcessTimes(handle, *map(ctypes.byref, timestamps)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            ticks = timestamps[0].value + 504911232000000000
+            activity[name] = (
+                ticks == identity.get("start_ticks")
+                and kernel.WaitForSingleObject(handle, 0) == 258
+            )
+        finally:
+            kernel.CloseHandle(handle)
+    return activity
+
+
 def guard_worker() -> None:
     global _job
     if _job is not None:

@@ -175,6 +175,30 @@ def smoke() -> dict:
             first = status()
             if not first["ready"] or first["healthy"] is not True:
                 raise AssertionError(first)
+            invoke("restart", name, "--service", "web")
+            scoped = status()
+            if (
+                not scoped["ready"]
+                or scoped["services"]["api"]["pid"] != first["services"]["api"]["pid"]
+                or scoped["services"]["web"]["pid"] == first["services"]["web"]["pid"]
+            ):
+                raise AssertionError(scoped)
+            # The automatic prepare path should also leave the upstream server running.
+            raw["services"]["web"]["env"] = {"FIXTURE_MODE": "reloaded"}
+            (source / "dev-tools.toml").write_text(render_toml(raw), encoding="utf-8")
+            deadline = time.monotonic() + 40
+            while time.monotonic() < deadline:
+                updated = status()
+                if (
+                    updated["ready"]
+                    and updated["services"]["web"]["pid"] != scoped["services"]["web"]["pid"]
+                ):
+                    break
+                time.sleep(0.5)
+            else:
+                raise AssertionError(updated)
+            if updated["services"]["api"]["pid"] != scoped["services"]["api"]["pid"]:
+                raise AssertionError("changing web settings restarted the upstream API")
             invoke("build", "--service", "api")
             manual_build = (workspace / "build.txt").read_text()
             first = status()
@@ -290,6 +314,8 @@ def smoke() -> dict:
                 "idle_wakeup": True,
                 "idle_backoff_observed": environment_name == "wsl",
                 "resource_restart": True,
+                "scoped_restart": True,
+                "scoped_maintenance": True,
                 "stopped_source_rebuild": True,
                 "rename": True,
                 "implicit_name": True,

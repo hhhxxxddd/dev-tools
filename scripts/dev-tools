@@ -87,4 +87,4 @@ fi
 python="$(get_internal_python)"
 export PYTHONPATH="$repo_root/src"
 export PYTHONUTF8=1
-exec "$python" -P -m dev_tools.cli "$@"
+exec "$python" -P -m dev_tools "$@"

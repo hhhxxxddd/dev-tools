@@ -31,6 +31,21 @@ class ServiceSelection:
         return cls(names, frozenset(spec.required_services(names)))
 
 
+def selected_services(spec: ProjectSpec, intent: dict) -> tuple[str, ...] | None:
+    selected = intent.get("selected") if intent.get("running") else None
+    if selected is None:
+        return None
+    return tuple(name for name in selected if name in spec.services)
+
+
+def dependents(spec: ProjectSpec, services) -> set[str]:
+    affected = set(services)
+    for name in spec.service_order():
+        if affected.intersection(spec.services[name].depends_on):
+            affected.add(name)
+    return affected
+
+
 def start_selection(
     spec: ProjectSpec, selected: tuple[str, ...] | None, active: tuple[str, ...]
 ) -> ServiceSelection:
@@ -58,11 +73,7 @@ def restoration_plan(
         return None
     names = tuple(name for name in active if name in spec.services)
     if intent.get("running"):
-        selected = intent.get("selected")
-        selection = ServiceSelection.resolve(
-            spec,
-            None if selected is None else tuple(name for name in selected if name in spec.services),
-        )
+        selection = ServiceSelection.resolve(spec, selected_services(spec, intent))
         names = tuple(
             name for name in selection.names if name in selection.required or name in active
         )

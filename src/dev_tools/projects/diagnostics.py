@@ -31,6 +31,7 @@ MESSAGES = {
     "log.tail": "Log tail clue (event time unverified): {message}",
     "service.not_ready": "Service did not become ready before timeout",
     "service.stopped": "Required service is stopped",
+    "selection.empty": "No selected services remain. Start a declared service.",
     "service.starting": "Service is starting",
     "monitor.stopped": "Required monitor is not running",
     "monitor.reported": "Monitor reported: {message}",
@@ -249,6 +250,8 @@ def project_diagnostics(project):
                 )
             )
     if not stopped:
+        if project.get("selection_empty"):
+            values.append(diagnostic("selection.empty"))
         previous = normalize(recovery.get("diagnostics")) or normalize(recovery.get("last_failure"))
         if not previous and (recovery.get("error") or project.get("maintenance_error")):
             previous = error_diagnostics(
@@ -259,7 +262,7 @@ def project_diagnostics(project):
         values.extend(value for value in previous if value.get("service") not in current_services)
         for name in project.get("expected_workers", []):
             worker = project.get("workers", {}).get(name, {})
-            if worker.get("phase") != "running" and not recovery:
+            if worker.get("phase") != "running" and (not recovery or recovery.get("error")):
                 values.append(diagnostic("monitor.stopped", service=name, stage="monitor"))
                 if worker.get("error"):
                     values.append(
@@ -271,7 +274,11 @@ def project_diagnostics(project):
                             evidence={"message": worker["error"]},
                         )
                     )
-        if project.get("prepared") is False and not recovery:
+        if (
+            project.get("prepared") is False
+            and not recovery
+            and project.get("desired_running") is not None
+        ):
             values.append(diagnostic("preparation.stale", stage="prepare"))
         if recovery and not values:
             values.append(diagnostic("operation.pending", stage="prepare", severity="info"))
@@ -328,9 +335,68 @@ def project_diagnostics(project):
     )
 
 
+def project_state(project: dict) -> str:
+    if project.get("error") or project.get("error_detail"):
+        return "error"
+    if project.get("desired_running") is False and all(
+        service.get("phase") == "stopped" for service in project.get("services", {}).values()
+    ):
+        return "stopped"
+    recovery = project.get("recovery")
+    if recovery:
+        progress = recovery_progress(recovery)
+        if progress["state"] == "running" and 0 <= time.time() - progress["last_progress_at"] < 120:
+            return (
+                "recovering"
+                if recovery.get("last_failure")
+                or (type(recovery.get("attempt")) is int and recovery["attempt"] > 1)
+                else "updating"
+            )
+        return "recovery-pending"
+    if project.get("maintenance_error"):
+        return "recovery-pending"
+    if project.get("selection_empty"):
+        return "not-ready"
+    services = [
+        service for service in project.get("services", {}).values() if service.get("required", True)
+    ]
+    if not services and project.get("ready"):
+        return "running"
+    phases = {service.get("phase", "unknown") for service in services}
+    if not phases or phases == {"stopped"}:
+        if project.get("desired_running"):
+            return "unexpected-stop"
+        if project.get("desired_running") is None and project.get("prepared") is False:
+            return "unprepared"
+        return "stopped"
+    for phase in ("failed", "restarting", "starting"):
+        if phase in phases:
+            return phase
+    if any(service.get("health") == "unhealthy" for service in services):
+        return "unhealthy"
+    access = project.get("windows_access", {}).get("state")
+    if access == "unreachable":
+        return "access-unavailable"
+    if access == "unknown":
+        return "access-unknown"
+    if phases == {"running"} and any(
+        project.get("workers", {}).get(name, {}).get("phase") != "running"
+        for name in project.get("expected_workers", [])
+    ):
+        return "monitor-down"
+    if phases == {"running"}:
+        return "running" if project.get("ready") else "not-ready"
+    return "partially-running" if "running" in phases else "unknown"
+
+
 def enrich(project):
     values = project_diagnostics(project)
-    return {**project, "diagnostics": values, "summary": summary(values)}
+    return {
+        **project,
+        "state": project_state(project),
+        "diagnostics": values,
+        "summary": summary(values),
+    }
 
 
 def recovery_progress(recovery, *, now=None):
@@ -349,7 +415,7 @@ def recovery_progress(recovery, *, now=None):
         else "failed"
         if recovery.get("error")
         else "running"
-        if recovery.get("updated_at")
+        if number(recovery.get("updated_at"))
         else "unknown",
         "stage": recovery.get("stage", recovery.get("operation")),
         "service": recovery.get("current_service"),

@@ -62,7 +62,7 @@ class ProjectListingTests(unittest.TestCase):
                             ["list", "--all", *(["--json"] if as_json else [])]
                         )
                     self.assertEqual(code, 0, errors)
-                    self.assertEqual(
+                    self.assertCountEqual(
                         [call.args for call in collect.call_args_list],
                         [("windows", settings), ("wsl", settings)],
                     )

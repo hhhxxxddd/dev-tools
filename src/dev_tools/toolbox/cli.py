@@ -12,7 +12,6 @@ from ..command_help import add_config, add_environment
 from ..i18n import message, t
 from ..presentation import format_table, warning
 from ..schemas import CLI_SCHEMA_VERSION
-from .network import check_target, collect_info, parse_target
 from .paths import collect_paths
 from .ports import collect_ports
 
@@ -58,6 +57,8 @@ def _command(value: str) -> str:
 
 
 def _target(value: str):
+    from .network import parse_target
+
     try:
         return parse_target(value)
     except (ValueError, UnicodeError) as exc:
@@ -384,6 +385,8 @@ def run(args):
             value.update(collect_ports(environment, port=value["port"], protocol=args.protocol))
             code = 0 if value["complete"] else 1
         else:
+            from .network import check_target, collect_info
+
             value["operation"] = args.net_action
             value.update(
                 collect_info()

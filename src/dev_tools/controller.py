@@ -13,10 +13,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-import urllib.request
-import zipfile
 from pathlib import Path, PurePosixPath
-from urllib.error import HTTPError
 
 from . import __version__
 from .command_help import add_environment
@@ -184,12 +181,17 @@ def verify_source(root: Path) -> None:
 
 
 def _read_url(url: str) -> bytes:
+    import urllib.request
+
     request = urllib.request.Request(url, headers={"User-Agent": "dev-tools/" + __version__})
     with urllib.request.urlopen(request, timeout=60) as response:
         return response.read()
 
 
 def download_release(destination: Path) -> Path:
+    import zipfile
+    from urllib.error import HTTPError
+
     try:
         release = json.loads(_read_url(f"https://api.github.com/repos/{UPSTREAM}/releases/latest"))
     except HTTPError as exc:

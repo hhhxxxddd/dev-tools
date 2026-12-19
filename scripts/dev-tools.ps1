@@ -76,7 +76,7 @@ function Invoke-InternalCli {
         $env:PYTHONUTF8 = '1'
         $env:WSL_UTF8 = '1'
         if ($Distro) { $env:DEV_TOOLS_DISTRO = $Distro }
-        & $python -P -m dev_tools.cli @CliArguments
+        & $python -P -m dev_tools @CliArguments
         $exitCode = $LASTEXITCODE
     }
     finally {

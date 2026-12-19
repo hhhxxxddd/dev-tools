@@ -178,6 +178,24 @@ class ControllerUpdateTests(unittest.TestCase):
             process.assert_not_called()
         self.assertEqual(read_json(path)["phase"], "restored")
 
+    def test_stop_during_restore_planning_is_not_overwritten(self):
+        for environment in ("windows", "wsl"):
+            with self.subTest(environment=environment):
+                engine, path = self.fixture(environment)
+                UpdateSession(yes=True).stop()
+                validate = engine._validate_plan
+
+                def stop_after_validation(plan, validate=validate, engine=engine):
+                    validate(plan)
+                    if not engine.intent().get("running"):
+                        engine.set_intent(running=False)
+
+                with patch.object(engine, "_validate_plan", side_effect=stop_after_validation):
+                    self.assertEqual(restore_receipt(path), 0)
+                self.assertFalse(engine.intent()["running"])
+                self.assertFalse(engine.backend.running)
+                self.assertTrue(read_json(path)["projects"][0]["cancelled"])
+
     def test_stop_during_restoration_is_not_reversed_by_retry(self):
         engine, self.path = self.fixture("windows")
         start = engine.backend.start

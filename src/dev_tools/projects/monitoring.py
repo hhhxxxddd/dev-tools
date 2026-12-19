@@ -31,8 +31,8 @@ class IdlePoll:
         self.delay = self.minimum if active else min(self.maximum, self.delay * 2)
 
 
-def source_snapshot(engine, *, shared=False, since=0.0) -> tuple[dict, str]:
-    if shared and engine.binding.source != engine.binding.workspace:
+def recent_observation(engine, *, since=0.0):
+    if engine.binding.source != engine.binding.workspace:
         try:
             record = read_json(engine.binding.state / "source-observation.json")
             observed = record.get("observed_at")
@@ -51,6 +51,12 @@ def source_snapshot(engine, *, shared=False, since=0.0) -> tuple[dict, str]:
                 return git, record["revision"]
         except ValueError, OSError:
             pass
+    return None
+
+
+def source_snapshot(engine, *, shared=False, since=0.0) -> tuple[dict, str]:
+    if shared and (observation := recent_observation(engine, since=since)):
+        return observation
     return git_snapshot(engine.executor), fingerprint(engine.binding, spec=engine.spec)
 
 

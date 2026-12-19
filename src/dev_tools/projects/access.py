@@ -7,7 +7,7 @@ import os
 import re
 import socket
 import stat
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -122,7 +122,7 @@ def _validated_targets(project: dict) -> list[dict] | None:
     return valid
 
 
-def _probe_address(target: tuple[str, int, str], host: str) -> dict:
+def _probe_address(target: tuple[str, int, str], host: str, cancellation=None) -> dict:
     from ..toolbox.network import check_target, parse_target
 
     protocol, port, path = target
@@ -137,7 +137,13 @@ def _probe_address(target: tuple[str, int, str], host: str) -> dict:
     # loopback explicitly. Literal loopbacks need no resolver child process.
     # Health endpoints may only implement GET; the bounded probe still reads
     # headers only and closes the response without consuming its body.
-    result = check_target(parse_target(logical), timeout=2, addresses=addresses, http_method="GET")
+    result = check_target(
+        parse_target(logical),
+        timeout=2,
+        addresses=addresses,
+        http_method="GET",
+        cancellation=cancellation,
+    )
     stages = result["stages"]
     failed = next((stage for stage in stages if stage["status"] == "failed"), None)
     http_status = next((stage["http_status"] for stage in stages if "http_status" in stage), None)
@@ -163,14 +169,40 @@ def _probe_address(target: tuple[str, int, str], host: str) -> dict:
     return value
 
 
-def probe(target: tuple[str, int, str]) -> dict:
+def probe(target: tuple[str, int, str], *, listing=False) -> dict:
     # Windows can delay refusing ::1 until the entire connect timeout expires.
     # Probe the two loopbacks independently so it cannot hide a working IPv4
     # listener, and an accepting-but-silent IPv4 relay cannot hide working IPv6.
+    from ..toolbox.network import ProbeCancellation
+
+    skipped = []
     with ThreadPoolExecutor(max_workers=2) as workers:
-        attempts = list(
-            workers.map(lambda host: _probe_address(target, host), ("127.0.0.1", "[::1]"))
-        )
+        v4 = ProbeCancellation() if listing else None
+        first = workers.submit(_probe_address, target, "127.0.0.1", v4)
+        # Give the common local fast path a short head start on list only.
+        # A stalled IPv4 relay must not consume the IPv6 timeout budget.
+        skip = False
+        if listing:
+            try:
+                skip = first.result(timeout=0.075)["reachable"]
+            except TimeoutError:
+                pass
+        if skip:
+            skipped.append("ipv6")
+            attempts = [first.result()]
+        else:
+            v6 = ProbeCancellation() if listing else None
+            second = workers.submit(_probe_address, target, "[::1]", v6)
+            jobs = {first: ("ipv4", v4), second: ("ipv6", v6)}
+            if listing:
+                for done in as_completed(jobs):
+                    if done.result()["reachable"]:
+                        for job, (family, cancellation) in jobs.items():
+                            if not job.done():
+                                skipped.append(family)
+                                cancellation.cancel()
+                        break
+            attempts = [job.result() for job, (family, _) in jobs.items() if family not in skipped]
     selected = next((attempt for attempt in attempts if attempt["reachable"]), None)
     if selected is None:
         selected = next(
@@ -178,10 +210,15 @@ def probe(target: tuple[str, int, str]) -> dict:
         )
     protocol, port, path = target
     address = f"localhost:{port}" if protocol == "tcp" else f"{protocol}://localhost:{port}{path}"
-    return {**selected, "target": address, "attempts": attempts}
+    return {
+        **selected,
+        "target": address,
+        "attempts": attempts,
+        "skipped_families": skipped,
+    }
 
 
-def windows_access(projects: list[dict]) -> list[dict]:
+def windows_access(projects: list[dict], *, listing=False) -> list[dict]:
     """Apply caller-side diagnostics without changing native state or processes."""
     declarations = [_validated_targets(project) for project in projects]
     unique = tuple(
@@ -192,7 +229,8 @@ def windows_access(projects: list[dict]) -> list[dict]:
         )
     )
     with ThreadPoolExecutor(max_workers=8) as workers:
-        results = dict(zip(unique, workers.map(probe, unique), strict=True))
+        check = (lambda target: probe(target, listing=True)) if listing else probe
+        results = dict(zip(unique, workers.map(check, unique), strict=True))
     values = []
     for project, targets in zip(projects, declarations, strict=True):
         checks = [

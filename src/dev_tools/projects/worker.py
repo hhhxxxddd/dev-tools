@@ -17,6 +17,10 @@ from .process_errors import process_error
 from .registry import write_json
 
 
+def restart_delay(consecutive: int) -> int:
+    return min(30, 2 ** min(5, max(0, consecutive - 1)))
+
+
 def run_worker(engine, name: str) -> int:
     stop = Event()
     for signum in (signal.SIGINT, signal.SIGTERM):
@@ -57,7 +61,7 @@ def run_worker(engine, name: str) -> int:
             raise ProjectError(message("unknown service: {service}", service=name))
         service = engine.spec.services[name]
         last_failure = None
-        restart_count = 0
+        restart_count = consecutive = 0
         while not stop.is_set():
             child = None
             try:
@@ -84,6 +88,7 @@ def run_worker(engine, name: str) -> int:
                     stderr=subprocess.STDOUT,
                     **engine.backend.child_options(),
                 )
+                started = time.monotonic()
                 phase(
                     "running",
                     pid=child.pid,
@@ -113,6 +118,7 @@ def run_worker(engine, name: str) -> int:
                     }
                 if restart:
                     restart_count += 1
+                    consecutive = 1 if time.monotonic() - started >= 60 else consecutive + 1
                 phase(
                     "restarting" if restart else "failed" if code else "stopped",
                     exit_code=code,
@@ -125,7 +131,7 @@ def run_worker(engine, name: str) -> int:
                 )
                 if not restart:
                     return code
-                stop.wait(1)
+                stop.wait(restart_delay(consecutive))
             except (ProjectError, OSError, subprocess.SubprocessError) as exc:
                 if isinstance(exc, subprocess.SubprocessError):
                     exc = process_error(exc)

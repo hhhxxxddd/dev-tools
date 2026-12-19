@@ -178,7 +178,15 @@ class WindowsBackend(Backend):
 
     def phases(self, workers: tuple[str, ...]) -> dict[str, dict]:
         directory = self.binding.state / "native"
-        activity = self._native("query", directory) if directory.is_dir() else {}
+        activity = {}
+        if directory.is_dir():
+            from .windows_job import worker_activity
+
+            identities = {name: read_json(self._identity_path(name)) for name in workers}
+            try:
+                activity = worker_activity(identities)
+            except OSError:
+                activity = self._native("query", directory)
         return {
             worker: self._phase(worker, active=bool(activity.get(worker))) for worker in workers
         }

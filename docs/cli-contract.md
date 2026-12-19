@@ -12,6 +12,10 @@ evidence 还可包含脱敏 target、整数 errno、exception/command，以及 C
 
 状态新增 `desired_running`（布尔或 null）、`expected_workers` 和 `recovery_progress`（对象或 null）。恢复进度含 `state=waiting|running|failed|unknown`、`stage/service/task/attempt/last_progress_at/retry_in_seconds`；旧 worker 缺少的值为 null。时间为 Unix 秒，倒计时仅用于展示；查询不写入状态。服务项可含 `diagnostics/updated_at/last_failure/restart_count`。健康、就绪和可选服务的既有聚合语义不变。
 
+项目 `status` 与 `list` 条目增加 `state`，其中 `unexpected-stop` 表示仍期望运行但必需服务均已停止，`monitor-down` 表示服务运行时缺少必需监控，`unprepared` 表示初次准备尚未完成。`updating` 和 `recovering` 表示最近 120 秒有首次准备或构建进度、重试进度，等待重试、失败或进度不明显示 `recovery-pending`。自动化仍以 `ready` 和诊断为准。`last_started_at`、`last_failure_at` 为已记录的最近启动成功和失败时间，单位为 Unix 秒，无记录时为 null，旧端可能省略。已选服务全部移除时，`selection_empty=true`、`ready=false`，诊断为 `selection.empty`。
+
+`restart [项目名] [--service 服务名]` 保持当前端默认值和原有退出码。Windows 查询 WSL 列表时，任一地址族成功后，`windows_access.checks[].skipped_families` 记录跳过或取消的地址族（`ipv4` 或 `ipv6`），未跳过时为空数组。`attempts` 仅包含已完成的探测。详细状态仍检查两个地址族。
+
 ## 命令与输出
 
 环境参数 `-e win|wsl` 可放在命令前后，显式参数始终指定执行端。具名 `start` 和 `stop` 省略 `-e` 时，分别只读查询 Windows 和配置的 WSL 发行版的注册表。仅一端注册时在该端执行。两端同名或任一查询无法确认时以退出码 `1` 停止，并提示指定 `-e`。两端均无匹配时报告项目未注册。查询只检查注册，具名启停的实际执行超时规则保持不变。

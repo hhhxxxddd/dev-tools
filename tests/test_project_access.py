@@ -205,6 +205,35 @@ class ProjectAccessTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return server.server_address[1]
 
+    def test_list_cancels_silent_ipv4_when_ipv6_succeeds(self):
+        from dev_tools.projects.access import _probe_address
+
+        received = threading.Event()
+        closed = threading.Event()
+
+        class Silent(socketserver.BaseRequestHandler):
+            def handle(self):
+                self.request.settimeout(4)
+                self.request.recv(8192)
+                received.set()
+                if not self.request.recv(1):
+                    closed.set()
+
+        port = self.serve(Silent)
+
+        def attempt(target, host, cancellation):
+            if host == "127.0.0.1":
+                return _probe_address(target, host, cancellation)
+            self.assertTrue(received.wait(1))
+            return {"reachable": True, "peer": "::1"}
+
+        with patch("dev_tools.projects.access._probe_address", side_effect=attempt):
+            value = probe(("http", port, "/"), listing=True)
+        self.assertEqual(value["skipped_families"], ["ipv4"])
+        self.assertEqual(value["peer"], "::1")
+        self.assertEqual(len(value["attempts"]), 1)
+        self.assertTrue(closed.wait(1))
+
     def test_real_accepting_but_silent_http_relay_is_not_healthy(self):
         release = threading.Event()
 

@@ -1,4 +1,5 @@
 {
+  "No selected services remain. Start a declared service.": "已选服务均已移除，请启动现有服务。",
   "Reason summaries:": "原因摘要：",
   "Cause: {reason}": "原因：{reason}",
   "internal worker requires PROJECT:SERVICE": "内部工作进程需要 PROJECT:SERVICE 标识",
@@ -259,10 +260,7 @@
   "Installation root must be separate from the source": "安装目录必须与源码目录分离",
   "Invalid controller installation target": "控制器安装目标无效",
   "Controller update failed; previous controller files were restored": "控制器更新失败，已恢复原有控制器文件",
-  "确认停止受影响项目，更新后恢复运行": "Confirm stopping affected projects and restoring them after the update",
-  "upgrade 获取新版并部署；update 部署当前代码到 WSL；status 查看部署状态；recover 重试恢复运行": "upgrade fetches and deploys updates; update deploys current code to WSL; status inspects deployment; recover retries restoration",
   "start --all cannot be combined with a project name or --service": "start --all 不能与项目名或 --service 同时使用",
-  "启动所选环境的全部项目，跳过已有活动服务的项目": "Start all projects in the selected environment, skipping projects with active workers",
   "Ports": "端口",
   "Type": "类型",
   "{project}: {result}": "{project}：{result}",

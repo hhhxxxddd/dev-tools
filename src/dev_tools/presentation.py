@@ -38,7 +38,17 @@ def status_label(value: str) -> str:
         "green"
         if value in {"running", "healthy", "ok", "created", "started"}
         else "red"
-        if value in {"error", "failed", "unhealthy", "invalid", "timeout", "access-unavailable"}
+        if value
+        in {
+            "error",
+            "failed",
+            "unhealthy",
+            "invalid",
+            "timeout",
+            "access-unavailable",
+            "unexpected-stop",
+            "monitor-down",
+        }
         else "muted"
         if value in {"stopped", "unknown"}
         else "yellow"
@@ -79,6 +89,11 @@ LABELS = {
     "not-ready": "未就绪",
     "partially-running": "部分运行",
     "recovery-pending": "待恢复",
+    "unexpected-stop": "异常停止",
+    "monitor-down": "监控异常",
+    "updating": "更新中",
+    "recovering": "恢复中",
+    "unprepared": "未准备",
     "stopped": "已停止",
     "healthy": "正常",
     "unhealthy": "异常",
