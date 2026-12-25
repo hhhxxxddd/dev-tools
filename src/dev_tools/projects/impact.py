@@ -18,6 +18,7 @@ PACKAGE_FILES = {
     "uv.toml",
     "requirements.txt",
     ".python-version",
+    "Cargo.toml",
     "pom.xml",
     "mvnw",
     "mvnw.cmd",

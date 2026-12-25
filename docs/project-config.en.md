@@ -227,7 +227,45 @@ Tasks and services also receive absolute DEV_TOOLS_SOURCE_ROOT (source checkout)
 Windows service and preparation children hide consoles. Each worker owns a separate Job Object, keeping client closure and stop isolated from other services; WSL uses native process groups and systemd control groups. Project stop terminates managed processes and releases their operating-system file locks without deleting application data, lock files or session markers.
 Hidden workers and GUI windows are handled separately: Windows children explicitly request SW_SHOWNORMAL to avoid inheriting the launcher's hidden state, while CREATE_NO_WINDOW hides consoles. No desktop-specific window switch is needed, and existing windows are unchanged.
 
-Rust supports root mise declarations, rust-toolchain/rust-toolchain.toml, Cargo.toml minimum rust-version requirements and Cargo workspace members. Participating frontend directories discover src-tauri/Cargo.toml with a tauri scope reason; old .local copies remain excluded by default. cargo/rustc commands require Rust. Declare tools=["node","rust"] when starting Tauri through npm; npm ci installs the project-local Tauri CLI. dev-tools does not execute npm scripts to infer tools, generate Cargo install tasks or automatically upgrade the compiler.
+To run Tauri through npm, invoke `tauri dev` and explicitly declare `tools = ["node", "rust"]`. The scanner recognizes `src-tauri/Cargo.toml` under a frontend directory without generating a second Rust service for Tauri.
+
+## Rust / Cargo
+
+`init` inspects manifests and entry paths statically. It recognizes root mise declarations, `rust-toolchain`, `rust-toolchain.toml` and minimum `rust-version` requirements. Scanning and `check` never run Cargo, build scripts or project code. Use `--toolchain system` for installed native tools. This setting applies to the entire project.
+
+- Discovery supports `src/main.rs`, `src/bin/*.rs`, `src/bin/*/main.rs` and explicit `[[bin]]` targets, respecting `autobins`. If `[[bin]]` renames an inferred entry point, only the declared name is used. Select a default with `package.default-run` when multiple binaries exist. Configure commands manually for ambiguous targets or required feature flags.
+- Long-running binaries include Axum, Actix Web and Rocket servers. Configure `health` explicitly if needed. Ports are never guessed. Use tasks for one-shot CLIs.
+- Workspace members share a root lockfile and fetch task. Executable members build separately. Libraries have no standalone service. Watches include transitive local `path` dependencies within the scan scope, including inherited `workspace.dependencies` and build dependencies. Local path dependencies within the scan scope are watched even when excluded from workspace membership. Target-specific dependencies are watched conservatively. Extend `watch` and `extensions` for additional sources, templates or assets.
+- In automatic mode, changed declarations or a missing lockfile trigger `cargo fetch`. WSL validates `Cargo.lock` before copying it back. Set `dependency_mode = "locked"` to require a usable lockfile. Build outputs remain in the native workspace.
+
+This example shows the configuration for a root binary named `demo` on both Windows and WSL.
+
+```toml
+[tasks.fetch-rust]
+command = ["cargo", "fetch", "--locked"]
+manager = "cargo"
+tools = ["rust"]
+
+[tasks.build-rust]
+command = ["cargo", "build", "--locked", "--bin", "demo"]
+role = "build"
+tools = ["rust"]
+
+[services.rust]
+command = ["cargo", "run", "--locked", "--bin", "demo"]
+prepare = ["fetch-rust"]
+tools = ["rust"]
+
+[builds.rust]
+watch = ["build.rs", "src"]
+extensions = [".rs"]
+resources = []
+structural = []
+source_task = "build-rust"
+resource_task = "build-rust"
+structural_task = "build-rust"
+restart_on_change = true
+```
 
 ## Native driver options
 
@@ -313,6 +351,7 @@ Watch must be nonempty and may contain project-relative files or directories. Ex
 - Added/deleted files or structural matches trigger structural builds.
 - Resource suffixes or changes within resources directories trigger resource builds.
 - Other monitored changes trigger source builds.
+- `restart_on_change` is an optional boolean that defaults to `false`. When enabled, source builds also stop the service and its running dependents, then restore them in dependency order on success. Resource and structural builds retain their existing restart behavior.
 
 dev-tools records fingerprints of watched source inputs after successful builds. `check` lists services requiring updates in `stale_builds`; `start` and `prepare` run their structural build tasks before starting services. Existing state without a fingerprint is conservatively built once. If source changes during a build, the operation fails and retains the previous fingerprint until a successful retry. With `rebuild_on_branch = true`, a branch or HEAD change also requires a structural build. This check covers only files in `watch` matching the `extensions` or `structural` rules; undeclared build outputs are not automatically validated.
 

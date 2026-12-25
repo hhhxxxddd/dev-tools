@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +28,12 @@ class Backend:
 
     def home(self) -> Path:
         return Path.home()
+
+    def cargo_path(self) -> str | None:
+        # Native workers (especially systemd) may not inherit a login shell's rustup PATH.
+        return shutil.which("cargo") or shutil.which(
+            "cargo", path=str(self.home() / ".cargo" / "bin")
+        )
 
     def environment(self) -> dict[str, str]:
         return os.environ.copy()

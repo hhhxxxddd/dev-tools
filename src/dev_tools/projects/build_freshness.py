@@ -143,10 +143,12 @@ def build_inputs(spec, binding, executor) -> dict[str, dict]:
                     groups[group].update(name.encode("utf-8") + b"\0" + content_hash)
         except FileNotFoundError as exc:
             raise ProjectError(message("project sources changed during build; retry")) from exc
+        policy_data = asdict(policy)
+        # Preserve existing build baselines when no restart was requested.
+        if not policy.restart_on_change:
+            policy_data.pop("restart_on_change")
         result[policy.service] = {
-            "policy": hashlib.sha256(
-                json.dumps(asdict(policy), sort_keys=True).encode()
-            ).hexdigest(),
+            "policy": hashlib.sha256(json.dumps(policy_data, sort_keys=True).encode()).hexdigest(),
             "git": git,
             "file_names": file_names.hexdigest(),
             **{name: digest.hexdigest() for name, digest in groups.items()},

@@ -12,7 +12,7 @@ from dev_tools.cli import parser
 from dev_tools.projects.cli import engine_for, run
 from dev_tools.projects.config import render_toml
 from dev_tools.projects.models import ProjectError
-from dev_tools.projects.registry import Registry, write_json
+from dev_tools.projects.registry import Registry, read_json, write_json
 from tests.test_project_engine import FakeBackend
 
 
@@ -31,6 +31,27 @@ class RegistryTests(unittest.TestCase):
         override.start()
         self.addCleanup(override.stop)
         self.registry = Registry("windows")
+
+    def test_state_snapshot_retries_transient_sharing_conflicts_only(self):
+        path = self.root / "state.json"
+        write_json(path, {})
+        with (
+            patch("dev_tools.projects.registry._STATE_RETRY_DELAYS", (0, 0)),
+            patch.object(Path, "read_bytes", side_effect=[PermissionError(), b'{"ok":true}']),
+        ):
+            self.assertEqual(read_json(path), {"ok": True})
+        with (
+            patch("dev_tools.projects.registry._STATE_RETRY_DELAYS", (0, 0)),
+            patch.object(Path, "replace", side_effect=PermissionError()) as replace,
+        ):
+            with self.assertRaises(PermissionError):
+                write_json(path, {})
+            self.assertEqual(replace.call_count, 3)
+            self.assertFalse(list(self.root.glob("*.tmp")))
+        with patch.object(Path, "read_bytes", return_value=b"invalid") as read:
+            with self.assertRaises(ValueError):
+                read_json(path)
+            read.assert_called_once()
 
     def source(self, name="demo"):
         source = self.root / name

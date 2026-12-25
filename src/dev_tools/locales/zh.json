@@ -1,4 +1,6 @@
 {
+  "Cargo did not produce a valid Cargo.lock": "Cargo 未生成有效的 Cargo.lock",
+  "builds.{service}.restart_on_change must be boolean": "builds.{service}.restart_on_change 必须是布尔值",
   "No selected services remain. Start a declared service.": "已选服务均已移除，请启动现有服务。",
   "Reason summaries:": "原因摘要：",
   "Cause: {reason}": "原因：{reason}",

@@ -62,6 +62,8 @@ python3 tests/integration/dependency_smoke.py
 unset DEV_TOOLS_TEST_SOURCE_ROOT
 ```
 
+`python tests/integration/rust_smoke.py` 使用已有的 Cargo、rustc 和链接器，在隔离的双成员 Workspace 中运行 TCP 服务。分别修改共享库与入口，验证响应内容、服务 PID、锁文件回写和原生构建目录。WSL 需要 root 和 systemd。
+
 监控回归覆盖缓存过期与启动隔离、构建前 Git 状态复核、停止取消维护和快照交接；访问回归覆盖接受连接但不响应 HTTP、IPv4/IPv6、普通用户读取 root 托管项目，以及符号链接/FIFO 元数据跳过。
 
 [MIT License](../LICENSE)
@@ -101,4 +103,4 @@ Windows 端口采集直接调用 IP Helper 和 Toolhelp API，无第三方运行
 
 Ubuntu 适配器测试不能代替真实 WSL 验证。发布前运行已有隔离 WSL 生命周期、依赖、工具链脚本及 Windows→WSL 部署与传输脚本，要求 systemd 和已安装的原生运行时。控制器包检查在临时原生目录重复部署两次，确认解释器绑定、注册和状态保留。不要用活动注册或中间件数据充当测试数据。
 
-公开 CLI 约定见[接口文档](cli-contract.md)。候选验证：`python -m dev_tools.release --output dist`，随后 `python -m dev_tools.package_smoke dist/dev-tools-0.5.9.zip`。候选可标记源码未提交；`--tag v0.5.9 --official` 要求源码已提交、工作区干净且 tag 对应当前提交。
+公开 CLI 约定见[接口文档](cli-contract.md)。候选验证：`python -m dev_tools.release --output dist`，随后 `python -m dev_tools.package_smoke dist/dev-tools-0.5.10.zip`。候选可标记源码未提交；`--tag v0.5.10 --official` 要求源码已提交、工作区干净且 tag 对应当前提交。

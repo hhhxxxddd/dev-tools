@@ -236,6 +236,24 @@ dev-tools restart my-app --service web -e win
 
 `list --all` 并发查询两端，按 Windows、WSL 顺序展示。运行中的 WSL 项目可复用同一轮同步监控最近 6 秒内的声明指纹。监控缺失、记录过期或 Git 忙碌时重新计算。`status`、`check` 和执行前校验始终重新检查。
 
+### Rust / Cargo
+
+在含 `Cargo.toml` 和 `src/main.rs` 的常驻服务目录中运行。以下示例使用本机已有的 Cargo、rustc 和链接器。若根级 mise 或 Rust 工具链文件已声明版本，可在第一行省略 `--toolchain system`。WSL 的注册和进程控制需要 root 权限。
+
+```shell
+dev-tools init --toolchain system --name demo
+dev-tools register
+dev-tools check
+dev-tools start
+dev-tools status
+dev-tools logs demo build-rust --task
+dev-tools stop
+```
+
+启动后编辑并保存 `src/main.rs`。监控会停止 `rust` 服务及运行中的依赖方，执行 `build-rust`，成功后重新启动。重启会短暂中断请求，并清空进程内状态。编译失败时查看任务日志，修复源码并保存后监控会重试。
+
+Workspace 按成员路径命名。例如 `apps/api` 对应 `rust-apps-api`，可用 `dev-tools start --service rust-apps-api` 单独启动。库由使用它的二进制服务监听。已有项目配置不会被 `init` 覆盖，详见 [Cargo 配置](project-config.md#rust--cargo)。
+
 ### 原生与跨端控制
 
 WSL 的 root 或 sudo 环境也可使用 `-e win` 查询、注册和控制 Windows 项目。即使 Linux PATH 不含 Windows 目录，也会根据实际磁盘挂载定位 PowerShell 7；必要时通过 Windows 自带 PowerShell 只读查询 Windows PATH 和安装记录，不读取用户 profile 或改动系统配置。WSL root 不会自动获得 Windows 管理员权限，Windows hosts 写入仍按需请求 UAC。命令为 `dev-tools hosts list -e win`（`hosts` 为复数）。

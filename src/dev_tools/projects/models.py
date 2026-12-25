@@ -144,6 +144,7 @@ class BuildSpec:
         "**/mvnw",
         "**/mvnw.cmd",
     )
+    restart_on_change: bool = False
 
 
 @dataclass(frozen=True)

@@ -321,6 +321,7 @@ def parse_project(raw: dict[str, Any], platform: str) -> ProjectSpec:
                 "extensions",
                 "resources",
                 "structural",
+                "restart_on_change",
             },
             f"builds.{service}",
         )
@@ -341,6 +342,11 @@ def parse_project(raw: dict[str, Any], platform: str) -> ProjectSpec:
                         task=task,
                     )
                 )
+        restart = item.get("restart_on_change", False)
+        if type(restart) is not bool:
+            raise ProjectError(
+                message("builds.{service}.restart_on_change must be boolean", service=service)
+            )
         builds.append(
             BuildSpec(
                 service,
@@ -364,6 +370,7 @@ def parse_project(raw: dict[str, Any], platform: str) -> ProjectSpec:
                     ),
                     "structural patterns",
                 ),
+                restart_on_change=restart,
             )
         )
     branch = raw.get("rebuild_on_branch", True)

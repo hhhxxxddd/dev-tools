@@ -84,6 +84,15 @@ class Executor:
                 else ["bash", "-c", command.script]
             )
         environment = self.user_environment({**maven_env, **(additions or {})})
+        if (
+            self.spec.toolchain == "system"
+            and argv[0] in {"cargo", "rustc"}
+            and not shutil.which(argv[0], path=environment.get("PATH"))
+            and (cargo := self.backend.cargo_path())
+        ):
+            directory = str(Path(cargo).parent)
+            environment["PATH"] = directory + os.pathsep + environment.get("PATH", "")
+            argv[0] = shutil.which(argv[0], path=directory) or argv[0]
         argv = self.backend.command(argv)
         if self.spec.toolchain == "mise":
             if shutil.which("mise") is None:

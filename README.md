@@ -2,7 +2,7 @@
 
 **简体中文** · [English](README.en.md)
 
-[![License MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE) [![Windows](https://img.shields.io/badge/Windows-11-blue)](docs/installation.md) [![WSL Ubuntu](https://img.shields.io/badge/WSL-Ubuntu-brightgreen)](docs/installation.md) [![Python 3.14](https://img.shields.io/badge/Python-3.14-blue)](docs/installation.md) [![Version 0.5.9](https://img.shields.io/badge/Version-0.5.9-blue)](CHANGELOG.md)
+[![License MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE) [![Windows](https://img.shields.io/badge/Windows-11-blue)](docs/installation.md) [![WSL Ubuntu](https://img.shields.io/badge/WSL-Ubuntu-brightgreen)](docs/installation.md) [![Python 3.14](https://img.shields.io/badge/Python-3.14-blue)](docs/installation.md) [![Version 0.5.10](https://img.shields.io/badge/Version-0.5.10-blue)](CHANGELOG.md)
 
 Windows / WSL 开发项目的热部署与热更新工具。
 
@@ -86,7 +86,10 @@ dev-tools start my-app -e win
 | Python | 读取 pyproject.toml，生成 uv 或 pip 准备流程；FastAPI 可生成 Uvicorn 热重载服务 |
 | Java / Maven | 识别多模块、Maven Wrapper 与 Spring Boot，生成准备和热部署流程 |
 | Docker Compose | 使用已有 Compose 声明；自动发现时优先采用 Compose |
-| Rust / Tauri、Gradle、自定义进程 | 支持版本元数据扫描；任务与启动命令需手动配置 |
+| Rust / Cargo | 识别普通二进制包和 Workspace，修改 `.rs` 后重新编译并重启受影响的服务 |
+| Tauri、Gradle、自定义进程 | 手动配置启动命令。Tauri 由 `tauri dev` 监听 Rust 改动 |
+
+已有 Cargo 且项目未声明 Rust 版本时，可用 `dev-tools init --toolchain system`。详见 [Rust 开发示例](docs/usage.md#rust--cargo)。
 
 支持多语言项目与声明的工作区、模块。完整字段和示例见[项目配置](docs/project-config.md)与[示例目录](examples/README.md)。
 

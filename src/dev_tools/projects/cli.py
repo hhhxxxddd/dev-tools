@@ -587,8 +587,8 @@ def emit(payload: dict, as_json: bool) -> None:
                 docker_group=label(requirements["docker_group"]),
             )
         )
-        for message in payload["unresolved"]:
-            print(t("  待解决：") + render(message))
+        for issue in payload["unresolved"]:
+            print(t("  待解决：") + render(issue))
         for notice in payload.get("warnings", []):
             print(warning(t("警告：{warning}", warning=render(notice))))
     if payload.get("completed"):

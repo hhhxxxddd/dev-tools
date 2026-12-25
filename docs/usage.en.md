@@ -236,6 +236,24 @@ Automatic maintenance uses service declarations, `prepare` task references, work
 
 `list --all` queries both environments concurrently and displays Windows first. For active WSL projects, the list can reuse a declaration fingerprint from the same sync session for up to 6 seconds. A missing monitor, expired record or busy Git operation triggers recomputation. `status`, `check` and pre-execution validation always check fresh inputs.
 
+### Rust / Cargo
+
+Run these commands in a long-running service project with `Cargo.toml` and `src/main.rs`. This example uses an existing native Cargo, rustc and linker. Omit `--toolchain system` on the first line when the root mise or Rust toolchain file declares a version. Registration and process control in WSL require root privileges.
+
+```shell
+dev-tools init --toolchain system --name demo
+dev-tools register
+dev-tools check
+dev-tools start
+dev-tools status
+dev-tools logs demo build-rust --task
+dev-tools stop
+```
+
+After startup, edit and save `src/main.rs`. The monitor stops the `rust` service and its running dependents, runs `build-rust` and restarts them on success. Requests are briefly interrupted and in-memory state is lost. If compilation fails, inspect the task log. Saving corrected source triggers a retry.
+
+Workspace service names follow member paths. For example, run `dev-tools start --service rust-apps-api` for `apps/api`. Binary services watch their local libraries. `init` preserves existing project files. See [Cargo configuration](project-config.en.md#rust--cargo).
+
 ### Native and cross-platform control
 
 WSL root and sudo environments can also use `-e win` to query, register and control Windows projects. When Linux PATH excludes Windows directories, PowerShell 7 is located from actual drive mounts; if needed, inbox Windows PowerShell reads Windows PATH and installation records without loading user profiles or changing system configuration. WSL root does not automatically obtain Windows administrator rights; hosts writes still request UAC when needed. Use `dev-tools hosts list -e win` (`hosts` is plural).

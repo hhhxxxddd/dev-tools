@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · **English**
 
-[![License MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE) [![Windows](https://img.shields.io/badge/Windows-11-blue)](docs/installation.en.md) [![WSL Ubuntu](https://img.shields.io/badge/WSL-Ubuntu-brightgreen)](docs/installation.en.md) [![Python 3.14](https://img.shields.io/badge/Python-3.14-blue)](docs/installation.en.md) [![Version 0.5.9](https://img.shields.io/badge/Version-0.5.9-blue)](CHANGELOG.md)
+[![License MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE) [![Windows](https://img.shields.io/badge/Windows-11-blue)](docs/installation.en.md) [![WSL Ubuntu](https://img.shields.io/badge/WSL-Ubuntu-brightgreen)](docs/installation.en.md) [![Python 3.14](https://img.shields.io/badge/Python-3.14-blue)](docs/installation.en.md) [![Version 0.5.10](https://img.shields.io/badge/Version-0.5.10-blue)](CHANGELOG.md)
 
 Hot deployment and live updates for development projects on Windows and WSL.
 
@@ -86,7 +86,10 @@ Use `list --all` to see registrations on both sides. Omitting the project name s
 | Python | Reads pyproject.toml and generates uv or pip preparation; FastAPI projects can receive a Uvicorn reload service |
 | Java / Maven | Detects multiple modules, Maven Wrapper and Spring Boot, generating preparation and hot deployment workflows |
 | Docker Compose | Uses existing Compose declarations; automatic discovery prefers Compose |
-| Rust / Tauri, Gradle, custom processes | Supports version metadata scanning; configure tasks and startup commands explicitly |
+| Rust / Cargo | Detects binary packages and workspaces. Editing `.rs` files rebuilds and restarts affected services. |
+| Tauri, Gradle, custom processes | Configure startup commands explicitly. `tauri dev` watches Rust changes for Tauri. |
+
+If Cargo is installed and the project declares no Rust version, use `dev-tools init --toolchain system`. See the [Rust walkthrough](docs/usage.en.md#rust--cargo).
 
 Supports mixed-language projects and declared workspaces and modules. See [project configuration](docs/project-config.en.md) and [examples](examples/README.md) for fields and templates.
 

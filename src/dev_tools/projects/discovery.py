@@ -8,6 +8,7 @@ from typing import Any
 from ..i18n import message
 from ..inspection import Inspection, current_inspection, read_toml
 from ..metadata import _read_json
+from .cargo import discover_cargo
 from .config import _strings, _table, parse_project
 from .detection import (
     _find,
@@ -73,7 +74,9 @@ def discover_project(
         identifiers[name] = identity
         return name
 
-    metadata = _find(root, COMPOSE_NAMES | {"package.json", "pom.xml", "pyproject.toml"})
+    metadata = _find(
+        root, COMPOSE_NAMES | {"package.json", "pom.xml", "pyproject.toml", "Cargo.toml"}
+    )
     compose_files = [path for path in metadata if path.name in COMPOSE_NAMES]
     if runtime not in {"auto", "host", "compose"}:
         raise ProjectError(message("runtime must be auto, host or compose"))
@@ -143,6 +146,7 @@ def discover_project(
             "health": {"tcp": port} if port else {},
             "restart": "on-failure",
         }
+    discover_cargo(root, [path for path in metadata if path.name == "Cargo.toml"], raw, identifier)
     poms = [path for path in metadata if path.name == "pom.xml"]
     for pom in poms:
         ancestors = [

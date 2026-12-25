@@ -1,4 +1,6 @@
 {
+  "Cargo did not produce a valid Cargo.lock": "Cargo did not produce a valid Cargo.lock",
+  "builds.{service}.restart_on_change must be boolean": "builds.{service}.restart_on_change must be boolean",
   "No selected services remain. Start a declared service.": "No selected services remain. Start a declared service.",
   "未准备": "Unprepared",
   "恢复中": "Recovering",

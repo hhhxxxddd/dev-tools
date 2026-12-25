@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import time
 import uuid
 from dataclasses import replace
 from pathlib import Path
@@ -12,6 +14,19 @@ from ..schemas import BINDING_SCHEMA_VERSION
 from .config import load_project
 from .models import ProjectBinding, ProjectError, validate_name
 
+# On Windows a reader may briefly prevent replacement, and a pending rename can
+# deny a concurrent open. Retry only those operations, never a parse error.
+_STATE_RETRY_DELAYS = (0.002, 0.005, 0.01, 0.02, 0.04, 0.06, 0.08, 0.1) if os.name == "nt" else ()
+
+
+def _state_io(operation, *args):
+    for delay in _STATE_RETRY_DELAYS:
+        try:
+            return operation(*args)
+        except PermissionError:
+            time.sleep(delay)
+    return operation(*args)
+
 
 def write_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -20,7 +35,7 @@ def write_json(path: Path, value: Any) -> None:
         temporary.write_text(
             json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n"
         )
-        temporary.replace(path)
+        _state_io(temporary.replace, path)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -28,7 +43,11 @@ def write_json(path: Path, value: Any) -> None:
 def read_json(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
-    value = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        content = _state_io(path.read_bytes)
+    except FileNotFoundError:
+        return {}
+    value = json.loads(content.decode("utf-8"))
     if not isinstance(value, dict):
         raise ProjectError(message("expected a JSON object in {path}", path=path))
     return value

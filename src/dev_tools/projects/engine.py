@@ -26,7 +26,13 @@ from .lifecycle import (
     start_selection,
 )
 from .logfiles import read_logs
-from .maintenance import LOCKFILES, atomic_write, clean_venv_task, discovery_plan
+from .maintenance import (
+    LOCKFILES,
+    atomic_write,
+    clean_venv_task,
+    discovery_plan,
+    resolved_lockfile,
+)
 from .models import ProjectBinding, ProjectError, ProjectSpec, dependency_order, within
 from .planning import PreparationPlan, fingerprint, preparation_plan, preparation_revisions
 from .registry import read_json, write_json
@@ -536,16 +542,13 @@ class ProjectEngine:
                         self.binding.workspace,
                         native.relative_to(self.binding.workspace).as_posix(),
                     )
-                    if native.is_symlink():
-                        raise ProjectError(
-                            message("refusing symbolic-link update: {path}", path=native)
-                        )
-                    if native.is_file():
+                    content = resolved_lockfile(task.manager, native)
+                    if content is not None:
                         source = within(self.binding.source, task.workdir) / filename
                         within(
                             self.binding.source, source.relative_to(self.binding.source).as_posix()
                         )
-                        updates[source] = native.read_bytes()
+                        updates[source] = content
             for source, content in updates.items():
                 self._check_intent(intent_token)
                 if revision != fingerprint(self.binding, spec=self.spec):
@@ -929,8 +932,16 @@ class ProjectEngine:
                     ]
                 )
             )
-            affected = set(active) if service is None else dependents(self.spec, (service,))
-            stop = tuple(name for name in active if name in affected) if kind != "source" else ()
+            if kind == "source":
+                changed = {
+                    policy.service
+                    for policy in self.spec.builds
+                    if policy.restart_on_change and service in (None, policy.service)
+                }
+                affected = dependents(self.spec, changed)
+            else:
+                affected = set(active) if service is None else dependents(self.spec, (service,))
+            stop = tuple(name for name in active if name in affected)
             record = {
                 "operation": "build",
                 "attempt": recovery.get("attempt", 0) + 1,

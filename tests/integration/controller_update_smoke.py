@@ -14,6 +14,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+from dev_tools import __version__
 from dev_tools.controller import clear_controller_bytecode
 from dev_tools.controller_update import UpdateSession, active_projects, update_with_recovery
 from dev_tools.projects.config import render_toml
@@ -40,16 +41,18 @@ def smoke():
         shutil.copytree(package, deployed)
         # Exercise genuine version replacement while keeping this fixture's controller API.
         version_file = deployed / "src/dev_tools/__init__.py"
-        version_file.write_text(version_file.read_text().replace('"0.5.2"', '"0.5.1"'))
+        # Use a same-length version to exercise stale bytecode across an update.
+        previous_version = "0.0." + __version__.rsplit(".", 1)[-1]
+        version_file.write_text(version_file.read_text().replace(__version__, previous_version))
         original_stat = (package / "src/dev_tools/__init__.py").stat()
         os.utime(version_file, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
         if native == "win":
             # A fully verified, isolated Scoop-shaped installation prevents
             # redeployment from touching the real user's PowerShell profile.
             metadata = deployed / "pyproject.toml"
-            metadata.write_text(metadata.read_text().replace('"0.5.2"', '"0.5.1"'))
+            metadata.write_text(metadata.read_text().replace(__version__, previous_version))
             receipt = json.loads((deployed / ".release.json").read_text())
-            receipt["version"] = "0.5.1"
+            receipt["version"] = previous_version
             for filename in ("src/dev_tools/__init__.py", "pyproject.toml"):
                 receipt["files"][filename] = hashlib.sha256(
                     (deployed / filename).read_bytes()
@@ -129,6 +132,7 @@ def smoke():
         registered = []
         with patch.dict(os.environ, environment, clear=True):
             try:
+                assert invoke("--version").stdout.strip() == f"dev-tools {previous_version}"
                 for project in names:
                     source = root / project
                     source.mkdir()
@@ -211,7 +215,7 @@ def smoke():
                             )
                             == 0
                         )
-                assert "0.5.2" in invoke("--version").stdout
+                assert invoke("--version").stdout.strip() == f"dev-tools {__version__}"
                 restored = status(name)
                 assert restored["services"]["api"]["phase"] == "running"
                 assert restored["services"]["extra"]["phase"] == "stopped"

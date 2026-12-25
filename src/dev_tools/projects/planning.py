@@ -18,9 +18,7 @@ from .maintenance import LOCKFILES, clean_venv_task, resolution_task
 from .models import ProjectBinding, ProjectError, ProjectSpec, TaskSpec, within
 from .toolchain import root_runtime_versions
 
-LOCKFILE_NAMES = frozenset(
-    {"Cargo.lock", *[name for files in LOCKFILES.values() for name in files]}
-)
+LOCKFILE_NAMES = frozenset(name for files in LOCKFILES.values() for name in files)
 
 
 def runtime_tools(item) -> set[str]:
@@ -72,6 +70,8 @@ def preparation_revisions(
         manager = task.manager or (command[0] if command else "")
         if manager in {"npm", "pnpm", "yarn", "bun", "node", "npx"}:
             names = {"package.json", "pnpm-workspace.yaml", ".npmrc", ".yarnrc.yml"}
+        elif manager == "cargo":
+            names = {"Cargo.toml", "rust-toolchain", "rust-toolchain.toml"}
         elif manager in {"uv", "pip", "python", "python3", "{python}", "{venv_python}"}:
             names = {"pyproject.toml", "requirements.txt", "uv.toml", ".python-version"}
         else:
@@ -190,7 +190,6 @@ def fingerprint(
         "docker-compose.yaml",
         "docker-compose.yml",
         "Cargo.toml",
-        "Cargo.lock",
         "rust-toolchain",
         "rust-toolchain.toml",
         *[name for files in LOCKFILES.values() for name in files],
@@ -455,11 +454,13 @@ def preparation_plan(
             "java": "java",
             "node": "node",
             "python": backend.python_command,
-            "rust": "cargo",
             "maven": "mvn",
         }
         for name in sorted(tools):
-            if shutil.which(commands.get(name, name)) is None:
+            executable = (
+                backend.cargo_path() if name == "rust" else shutil.which(commands.get(name, name))
+            )
+            if executable is None:
                 unresolved.append(
                     message("system tool {name} is unavailable; declare it with mise", name=name)
                 )

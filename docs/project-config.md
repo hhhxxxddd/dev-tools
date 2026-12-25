@@ -227,7 +227,45 @@ dev-tools stop desktop-app
 Windows 服务和准备子进程隐藏控制台，每个 worker 通过独立 Job Object 管理后代，窗口关闭或 stop 不会跨服务终止进程；WSL 使用原生进程组和 systemd 控制组。项目级 stop 停止本次受管的全部进程，释放其持有的系统文件锁，但不删除应用数据、锁文件或会话标记。
 隐藏 worker 与图形窗口分别处理：Windows 子进程显式使用 SW_SHOWNORMAL，避免继承启动器的隐藏状态，同时通过 CREATE_NO_WINDOW 隐藏控制台；不额外增加 desktop 专用窗口开关，也不改变已经运行的窗口。
 
-Rust 支持根级 mise 声明、rust-toolchain/rust-toolchain.toml 与 Cargo.toml 的 rust-version 最低要求，及 Cargo workspace 成员。已纳入的前端目录会识别 src-tauri/Cargo.toml，范围原因为 tauri；.local 中的旧副本仍默认排除。cargo/rustc 命令识别为 Rust 工具需求；通过 npm 启动 Tauri 时显式声明 tools=["node","rust"]，npm ci 安装项目内 Tauri CLI，dev-tools 不执行 npm 脚本推测工具，也不创建 Cargo 安装任务或自动升级编译器。
+启动 Tauri 时可通过 npm 执行 `tauri dev` 并显式声明 `tools = ["node", "rust"]`。扫描器识别前端目录下的 `src-tauri/Cargo.toml`，不会再为 Tauri 生成第二个 Rust 服务。
+
+## Rust / Cargo
+
+`init` 静态读取 Cargo 清单和入口路径，支持根级 mise、`rust-toolchain`、`rust-toolchain.toml` 和 `rust-version` 最低要求。扫描和 `check` 不运行 Cargo、构建脚本或项目代码。已有系统工具链可用 `--toolchain system`，此选项作用于整个项目。
+
+- 识别 `src/main.rs`、`src/bin/*.rs`、`src/bin/*/main.rs` 和显式 `[[bin]]`，遵循 `autobins`。用 `[[bin]]` 为已有入口改名时，只使用声明的名称。多个入口用 `package.default-run` 指定默认项。没有唯一入口或需要额外功能开关时，请手动配置命令。
+- 常驻服务包括使用 Axum、Actix Web 或 Rocket 的普通二进制包。不会猜测端口，可自行配置 `health`。一次性 CLI 建议配置为任务。
+- Workspace 共用根级锁文件和准备任务。每个可运行成员单独构建，库包不会独立启动。监听成员及扫描范围内传递的本地 `path` 依赖，包括 `workspace.dependencies` 引用和构建依赖。即使依赖包被 Workspace 排除，只要在扫描范围内并通过本地路径引用，也会监听。平台条件依赖保守地一并监听。额外源码目录、模板或资源可补充到 `watch` 和 `extensions`。
+- 默认自动模式下，声明改变或缺锁时用 `cargo fetch` 解析依赖，WSL 校验后回写 `Cargo.lock`。设置 `dependency_mode = "locked"` 要求已有可用锁文件。编译产物保留在各自的原生工作区。
+
+下例为根目录二进制目标 `demo` 的配置片段，Windows 和 WSL 共用。
+
+```toml
+[tasks.fetch-rust]
+command = ["cargo", "fetch", "--locked"]
+manager = "cargo"
+tools = ["rust"]
+
+[tasks.build-rust]
+command = ["cargo", "build", "--locked", "--bin", "demo"]
+role = "build"
+tools = ["rust"]
+
+[services.rust]
+command = ["cargo", "run", "--locked", "--bin", "demo"]
+prepare = ["fetch-rust"]
+tools = ["rust"]
+
+[builds.rust]
+watch = ["build.rs", "src"]
+extensions = [".rs"]
+resources = []
+structural = []
+source_task = "build-rust"
+resource_task = "build-rust"
+structural_task = "build-rust"
+restart_on_change = true
+```
 
 ## 原生驱动选项
 
@@ -313,6 +351,7 @@ watch 必须非空，可填写相对项目根的文件或目录。extensions/res
 - 新增、删除文件或匹配 structural 模式的变化触发结构构建。
 - resources 扩展名或 resources 目录中的变化触发资源构建。
 - 其他已监控文件变化触发源码构建。
+- `restart_on_change` 是可选布尔值，默认为 `false`。开启后，源码构建也会先停止当前服务和运行中的依赖方，成功后按依赖顺序恢复。资源和结构构建原有的重启行为不变。
 
 dev-tools 会为成功完成的构建记录监控范围内的源码指纹。`check` 以 `stale_builds` 列出需要更新的服务，`start` 和 `prepare` 会先执行其结构构建任务，再启动服务；旧状态没有指纹时也会保守构建一次。构建期间如果源码再次变化，操作会失败并保留原指纹，重试后才会记录新的基线。`rebuild_on_branch = true` 时分支或 HEAD 变化也需要结构构建。此检查仅覆盖 `watch` 中符合 `extensions` 或 `structural` 规则的文件，未声明的构建产物不会被自动判定。
 

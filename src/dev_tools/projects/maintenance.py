@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import os
 import stat
+import tomllib
 import uuid
 from dataclasses import replace
 from pathlib import Path
@@ -20,6 +21,7 @@ LOCKFILES = {
     "yarn": ("yarn.lock",),
     "bun": ("bun.lock", "bun.lockb"),
     "uv": ("uv.lock",),
+    "cargo": ("Cargo.lock",),
 }
 
 
@@ -99,6 +101,10 @@ def resolution_task(task: TaskSpec) -> TaskSpec | None:
     manager = task.manager
     if manager not in LOCKFILES or not argv or argv[0] != manager:
         return None
+    if manager == "cargo" and argv == ("cargo", "fetch", "--locked"):
+        return replace(
+            task, name="resolve-" + task.name, command=CommandSpec(argv=("cargo", "fetch"))
+        )
     # Only standard install commands are managed. Custom package selections or flags
     # remain the user's workflow, rather than silently resolving a different scope.
     if any(
@@ -143,6 +149,38 @@ def resolution_task(task: TaskSpec) -> TaskSpec | None:
     else:
         return None
     return replace(task, name="resolve-" + task.name, command=CommandSpec(argv=command))
+
+
+def resolved_lockfile(manager: str, path: Path) -> bytes | None:
+    """Only return a validated native output for publication back to the source."""
+    if path.is_symlink() or path.is_junction():
+        raise ProjectError(message("refusing symbolic-link update: {path}", path=path))
+    if not path.is_file():
+        if manager == "cargo":
+            raise ProjectError(message("Cargo did not produce a valid Cargo.lock"))
+        return None
+    content = path.read_bytes()
+    if manager == "cargo":
+        validate_cargo_lock(content)
+    return content
+
+
+def validate_cargo_lock(content: bytes) -> None:
+    try:
+        packages = tomllib.loads(content.decode("utf-8")).get("package")
+        if (
+            isinstance(packages, list)
+            and packages
+            and all(
+                isinstance(item, dict)
+                and all(isinstance(item.get(key), str) and item[key] for key in ("name", "version"))
+                for item in packages
+            )
+        ):
+            return
+    except ValueError:
+        pass
+    raise ProjectError(message("Cargo did not produce a valid Cargo.lock"))
 
 
 def clean_venv_task(task: TaskSpec, root: Path) -> TaskSpec:
