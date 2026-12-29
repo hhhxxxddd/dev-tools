@@ -4,11 +4,16 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from threading import Barrier, Event, Lock
+from unittest.mock import Mock, patch
 
-from dev_tools.i18n import language_scope
+from dev_tools.i18n import language, language_scope
 from dev_tools.report import (
+    GIT_WORKERS,
     Runner,
+    _on_windows_drive,
+    _repository_reports,
+    _windows_status_mounts,
     collect_report,
     decode_output,
     discover,
@@ -28,6 +33,8 @@ from dev_tools.settings import SettingsError, load_settings, render_settings
 
 
 class FakeRunner:
+    timeout = 90
+
     def __init__(self, overrides=None):
         self.calls = []
         self.options = []
@@ -48,6 +55,146 @@ class FakeRunner:
         if "porcelain" in text:
             return {"status": "ok", "line_count": 0, "output": "", "exit_code": 0}
         return {"status": "ok", "output": output, "exit_code": 0}
+
+
+class ParallelReportTests(unittest.TestCase):
+    def test_git_workers_overlap_but_merge_in_root_order_and_isolate_failures(self):
+        barrier = Barrier(GIT_WORKERS, timeout=5)
+        second_done = Event()
+        lock = Lock()
+        active = maximum = 0
+
+        class ParallelRunner(FakeRunner):
+            def run(self, command, **options):
+                nonlocal active, maximum
+                if "fetch" not in command:
+                    return super().run(command, **options)
+                index = int(options["cwd"].name)
+                with lock:
+                    active += 1
+                    maximum = max(maximum, active)
+                if index < GIT_WORKERS:
+                    barrier.wait()
+                if index == 0 and not second_done.wait(5):
+                    raise AssertionError("another repository must be able to finish first")
+                if index == 1:
+                    second_done.set()
+                with lock:
+                    active -= 1
+                return {"status": "timeout" if index == 1 else "ok", "output": ""}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = [Path(tmp) / str(i) for i in range(GIT_WORKERS + 2)]
+            results = _repository_reports(roots, ParallelRunner(), True)
+        self.assertEqual(maximum, GIT_WORKERS)
+        self.assertEqual([r["name"] for r in results], [p.name for p in roots])
+        self.assertEqual([r["name"] for r in results if r["freshness"] == "cached"], ["1"])
+
+    def test_software_and_git_overlap_with_language_and_dependency_order_preserved(self):
+        barrier = Barrier(3, timeout=5)
+        phases = []
+
+        class Probes(FakeRunner):
+            def run(self, command, **options):
+                if (
+                    "status" in command
+                    or (command[0] == "mise" and "--installed" in command)
+                    or "--upgradable" in command
+                ):
+                    phases.append(language())
+                    barrier.wait()
+                return super().run(command, **options)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".git").mkdir()
+            config = root / "config.toml"
+            config.write_text(
+                'language="en"\n[report]\nroots=["."]\n'
+                'collectors=["git","mise","npm","wsl","apt"]\nrefresh=false\n'
+            )
+            runner = Probes()
+            report = collect_report(config, runner=runner)
+        self.assertEqual(phases, ["en"] * 3)
+        self.assertEqual(report["repositories"][0]["fetch"]["status"], "skipped")
+        self.assertNotRegex(render_report(report), r"[\u4e00-\u9fff]")
+        self.assertFalse(any("fetch" in c or "outdated" in c for c in runner.calls))
+        self.assertLess(
+            runner.calls.index(["mise", "ls", "--installed", "--json"]),
+            runner.calls.index(["npm", "list", "-g", "--depth=0", "--json"]),
+        )
+
+    def test_only_mounted_status_crosses_boundary_and_linked_fetch_waits(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ):
+            root = Path(tmp)
+            mounted = root / "mounted"
+            local = root / "mounted-other"
+            linked = mounted / "linked"
+            linked.mkdir(parents=True)
+            (mounted / ".git").mkdir()
+            (local / ".git").mkdir(parents=True)
+            (linked / ".git").write_text("gitdir: ../.git/worktrees/linked")
+            calls = []
+
+            class Trace(FakeRunner):
+                def run(self, command, **options):
+                    calls.append((options["cwd"], command))
+                    return super().run(command, **options)
+
+            with patch("dev_tools.report._windows_status_mounts", return_value=[mounted.resolve()]):
+                results = _repository_reports([linked, local, mounted], Trace(), True)
+            self.assertEqual([r["name"] for r in results], ["linked", "mounted-other", "mounted"])
+            self.assertEqual([p for p, c in calls if c[0] == "git.exe"], [mounted])
+            self.assertTrue(all("status" in c for _, c in calls if c[0] == "git.exe"))
+            self.assertEqual([p for p, c in calls if "fetch" in c][-1], linked)
+            self.assertTrue(all("--no-optional-locks" in c for _, c in calls))
+            os.environ["GIT_INDEX_FILE"] = "custom"
+            self.assertEqual(_windows_status_mounts(), [])
+
+    def test_nested_native_mount_or_unreadable_git_directory_uses_native_git(self):
+        mount = Mock()
+        mount.stat.return_value.st_dev = 1
+        root = Mock()
+        root.resolve.return_value = root
+        root.is_relative_to.return_value = True
+        root.stat.return_value.st_dev = 2
+        self.assertFalse(_on_windows_drive(root, [mount]))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            self.assertFalse(_on_windows_drive(path, [path.resolve()]))
+
+    def test_explicit_shared_git_paths_serialize_fetches_and_keep_native_status(self):
+        repos = [Path("one"), Path("two")]
+        for key in ("GIT_DIR", "GIT_COMMON_DIR"):
+            with self.subTest(key=key), patch.dict(os.environ, {key: "shared"}):
+                self.assertEqual(_windows_status_mounts(), [])
+                with patch("dev_tools.report.ThreadPoolExecutor") as pool:
+                    runner = FakeRunner()
+                    rows = _repository_reports(repos, runner, True)
+                    pool.assert_not_called()
+                self.assertEqual([row["name"] for row in rows], ["one", "two"])
+                self.assertEqual(sum("fetch" in c for c in runner.calls), 2)
+                self.assertTrue(all(c[0] == "git" for c in runner.calls))
+
+    def test_windows_status_fallback_obeys_original_timeout(self):
+        for failure in ("missing", "failed", "timeout"):
+            with self.subTest(failure=failure):
+                runner = FakeRunner({"git.exe": {"status": failure, "output": ""}})
+                result = git_report(Path("."), runner, False, windows_status=True)
+                statuses = [c[0] for c in runner.calls if "status" in c]
+                if failure == "timeout":
+                    self.assertEqual(statuses, ["git.exe"])
+                    self.assertEqual(result["worktree"], "error")
+                else:
+                    self.assertEqual(statuses, ["git.exe", "git"])
+                    self.assertTrue(0 < runner.options[1]["timeout"] <= runner.timeout)
+                    self.assertEqual(result["worktree"], "clean")
+
+        runner = FakeRunner({"git.exe": {"status": "failed", "output": ""}})
+        with patch("dev_tools.report.time.monotonic", side_effect=[1, 1 + runner.timeout]):
+            result = git_report(Path("."), runner, False, windows_status=True)
+        self.assertEqual(result["worktree"], "error")
+        self.assertEqual(sum("status" in c for c in runner.calls), 1)
 
 
 class ReportTests(unittest.TestCase):

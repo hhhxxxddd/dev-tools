@@ -8,6 +8,8 @@ import shutil
 import signal
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -20,9 +22,12 @@ from .report_updates import (
     query_updates,
     snap_packages,
 )
+from .runtimes.platforms.windows_interop import windows_mounts
 from .settings import Settings, load_settings, native_path
 
 SKIP = {".git", "node_modules", ".venv", "venv", "vendor", "dist", "build", "__pycache__"}
+GIT_WORKERS = 4
+TOOL_WORKERS = 4
 
 
 def scrub(value: str) -> str:
@@ -165,11 +170,11 @@ def discover(roots: list[str], depth: int, limit: int = 256) -> tuple[list[Path]
     return repos, issues
 
 
-def git_report(path: Path, runner: Runner, refresh: bool) -> dict:
-    def git(*args: str, **options) -> dict:
+def git_report(path: Path, runner: Runner, refresh: bool, *, windows_status: bool = False) -> dict:
+    def git(*args: str, executable: str = "git", **options) -> dict:
         return runner.run(
             [
-                "git",
+                executable,
                 "--no-optional-locks",
                 "-c",
                 "core.fsmonitor=false",
@@ -192,7 +197,18 @@ def git_report(path: Path, runner: Runner, refresh: bool) -> dict:
             client = git("config", "--show-scope", "--null", "--get", "core.sshCommand")
             windows_ssh = client["status"] == "ok" and client["output"] == "global\0ssh.exe\0"
         fetch = git("fetch", "--all", "--no-recurse-submodules", windows_ssh=windows_ssh)
-    worktree = git("status", "--porcelain=v1", count_lines=True)
+    status_args = ("status", "--porcelain=v1")
+    if windows_status:
+        # Only the read-only file walk crosses the WSL boundary. Fetch and refs
+        # still use the caller's Git configuration, remotes and SSH client.
+        started = time.monotonic()
+        worktree = git(*status_args, executable="git.exe", count_lines=True)
+        if worktree["status"] in {"missing", "failed"}:
+            remaining = runner.timeout - (time.monotonic() - started)
+            if remaining > 0:
+                worktree = git(*status_args, count_lines=True, timeout=remaining)
+    else:
+        worktree = git(*status_args, count_lines=True)
     upstream = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
     tracking, ahead, behind = "no-upstream", None, None
     if upstream["status"] == "ok":
@@ -246,6 +262,96 @@ def _collect_report(
     enabled = set(cfg["collectors"])
     roots = [str(native_path(path, settings.path.parent)) for path in cfg["roots"]]
     repos, issues = discover(roots, cfg["max_depth"]) if "git" in enabled else ([], [])
+    # Keep dependent probes together (e.g. npm needs mise's installed list).
+    # Each worker returns its own mapping, merged in a fixed order.
+    windows = (
+        ({"winget"}, {"store"}, {"scoop"}) if os.name == "nt" else ({"winget", "store", "scoop"},)
+    )
+    groups = ({"mise", "npm"}, *windows, {"apt"}, {"snap"}, {"rustup"})
+    with ThreadPoolExecutor(max_workers=TOOL_WORKERS) as pool:
+        tools = [
+            pool.submit(
+                copy_context().run,
+                _software_group,
+                settings,
+                runner,
+                refresh,
+                timeout,
+                enabled.intersection(group | {"wsl"}),
+            )
+            for group in groups
+            if enabled & group
+        ]
+        repository_results = _repository_reports(repos, runner, refresh)
+        collectors = {k: v for future in tools for k, v in future.result().items()}
+    return {
+        "collected_at": datetime.now(UTC).isoformat(),
+        "platform": platform.system(),
+        "refresh_requested": refresh,
+        "config_state": settings.state,
+        "roots_count": len(roots),
+        "language": settings.language,
+        "repositories": repository_results,
+        "discovery_issues": issues,
+        "collectors": collectors,
+        "policy": "fetch and indexes only; no pull, install, upgrade, agreements or credential changes",
+    }
+
+
+def _windows_status_mounts() -> list[Path]:
+    if os.name == "nt" or any(
+        key in os.environ
+        for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
+    ):
+        return []
+    return windows_mounts() if shutil.which("git.exe") else []
+
+
+def _on_windows_drive(path: Path, mounts: list[Path]) -> bool:
+    # A Linux filesystem can be mounted inside a Windows drive. In that case
+    # git.exe would see the underlying Windows directory, not this checkout.
+    try:
+        root = path.resolve()
+        for mount in mounts:
+            if root.is_relative_to(mount):
+                device = mount.stat().st_dev
+                return root.stat().st_dev == device == (root / ".git").stat().st_dev
+    except OSError:
+        pass
+    return False
+
+
+def _repository_reports(repos: list[Path], runner: Runner, refresh: bool) -> list[dict]:
+    if not repos:
+        return []
+    if refresh and ("GIT_DIR" in os.environ or "GIT_COMMON_DIR" in os.environ):
+        # Even unrelated paths can target the same ref store through the environment.
+        return [git_report(path, runner, refresh) for path in repos]
+    mounts = _windows_status_mounts()
+    # A .git file may refer to a linked worktree that shares another checkout's
+    # ref store. Do not fetch those concurrently with the main checkout.
+    linked = set()
+    for path in repos:
+        metadata = path / ".git"
+        if metadata.is_symlink() or metadata.is_file() or (metadata / "commondir").is_file():
+            linked.add(path)
+
+    def collect(path: Path) -> dict:
+        windows_status = bool(mounts) and path not in linked and _on_windows_drive(path, mounts)
+        return git_report(path, runner, refresh, windows_status=windows_status)
+
+    with ThreadPoolExecutor(max_workers=GIT_WORKERS) as pool:
+        pending = {
+            path: pool.submit(copy_context().run, collect, path)
+            for path in repos
+            if not refresh or path not in linked
+        }
+    return [pending[path].result() if path in pending else collect(path) for path in repos]
+
+
+def _software_group(
+    settings: Settings, runner: Runner, refresh: bool, timeout: int, enabled: set[str]
+) -> dict:
     collectors = {}
 
     def run(name: str, command: list[str], **kwargs) -> dict:
@@ -256,7 +362,6 @@ def _collect_report(
     def skip(name: str, message: str) -> None:
         collectors[name] = {"status": "skipped", "output": message}
 
-    repository_results = [git_report(p, runner, refresh) for p in repos]
     installed = {"status": "skipped"}
     if "mise" in enabled:
         installed = run("mise_installed", ["mise", "ls", "--installed", "--json"])
@@ -474,18 +579,7 @@ def _collect_report(
                 npm["output"] = t("全局包：{value} 个", value=len(npm["versions"]))
             except ValueError, TypeError, AttributeError:
                 npm["output"] = t("无法解析全局包")
-    return {
-        "collected_at": datetime.now(UTC).isoformat(),
-        "platform": platform.system(),
-        "refresh_requested": refresh,
-        "config_state": settings.state,
-        "roots_count": len(roots),
-        "language": settings.language,
-        "repositories": repository_results,
-        "discovery_issues": issues,
-        "collectors": collectors,
-        "policy": "fetch and indexes only; no pull, install, upgrade, agreements or credential changes",
-    }
+    return collectors
 
 
 def render_report(report: dict) -> str:
