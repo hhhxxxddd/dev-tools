@@ -93,6 +93,14 @@ def snap_packages(output: str) -> list[dict]:
     return packages
 
 
+def query_rustup_updates(result: dict) -> None:
+    # A pinned toolchain can leave rustup check with nothing to report.
+    if result["status"] == "ok" and result.get("exit_code") == 0 and not result["output"].strip():
+        result["updates"] = []
+        return
+    query_updates(result, rustup_updates, update_codes=(100,))
+
+
 def rustup_updates(output: str) -> list[dict]:
     updates = []
     recognized = False
@@ -108,7 +116,7 @@ def rustup_updates(output: str) -> list[dict]:
     return updates
 
 
-def query_updates(result: dict, parser, *, success_codes: tuple[int, ...] = (0,)) -> None:
+def query_updates(result: dict, parser, *, update_codes: tuple[int, ...] = ()) -> None:
     if result["status"] in {"missing", "timeout", "skipped"}:
         return
     try:
@@ -117,8 +125,12 @@ def query_updates(result: dict, parser, *, success_codes: tuple[int, ...] = (0,)
         if result["status"] == "ok":
             result["status"] = "parse-error"
         return
+    code = result.get("exit_code", 0)
+    if code in update_codes and not updates:
+        result["status"] = "parse-error"
+        return
     result["updates"] = updates
-    if result.get("exit_code", 0) in success_codes:
+    if code == 0 or code in update_codes:
         result["status"] = "updates" if updates else "ok"
     elif updates:
         result["status"] = "partial"

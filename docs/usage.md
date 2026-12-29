@@ -98,9 +98,12 @@ dev-tools report --json --output report.json
 | wsl | 允许 Windows 在配置的发行版中执行已启用的 mise/APT/Snap/Rustup/npm 采集器 |
 
 report 默认刷新，可能联网或更新本机索引；不会安装或升级软件，也不接受自定义脚本采集器。
+
+Git 改动数按完整的 `git status --porcelain=v1` 标准输出逐行统计，不计入警告，也不受报告文本长度限制。共享工作区的两端 Git 换行符规则应保持一致。需要从 WSL 使用 Windows OpenSSH 时，可在 WSL 用户级 Git 配置中用 `includeIf` 限定仓库，并在对应的配置文件中设置 `core.sshCommand = ssh.exe`。仅当生效的设置来自用户级配置且值为 `ssh.exe` 时，日报才切换客户端。它会保留非交互模式和严格主机校验。已有的 `GIT_SSH_COMMAND` 优先。
+
 明确采集失败、超时、部分结果、解析错误或仓库发现问题时保留报告并返回 1；可选工具缺失、禁用项或正常发现更新本身不算执行失败。
 `--no-refresh` 禁止 Git fetch、索引刷新及 mise/Store/Snap/Rustup 更新查询，但 npm 更新查询仍可能联网；无需该查询时从 collectors 移除 npm。无法确定 mise 管理的 npm 清单时跳过 npm 更新查询。WSL 跳过 Windows 采集器。
-mise、Store、Snap、Rustup 更新查询输出结构化 updates；Rustup 的更新退出码 100 不作为失败，部分有效结果会保留。未知响应格式标记 parse-error，不据此报告全部最新。
+mise、Store、Snap、Rustup 更新查询输出结构化 updates。Rustup 检查成功且输出为空时，更新列表为空。退出码 100 需要至少一条可识别的更新记录，否则报告异常。部分有效结果会保留，无法识别的非空成功响应标记为 parse-error。
 Store 的 `discovery` 保留批量原始输出和候选，`checks` 保留逐项状态、原始输出及 `update_available` 判定（true/false/null）。批量确认输入失败、候选数量不完整或逐项失败/超时时标记 partial；未确认项不列入 updates，也不视为最新。文本报告只展示确认结果，避免重复显示批量误报。
 
 ## SSH

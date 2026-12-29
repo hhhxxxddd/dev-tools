@@ -1,3 +1,6 @@
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,7 +17,13 @@ from dev_tools.report import (
     scrub,
 )
 from dev_tools.report_store import collect_store_updates
-from dev_tools.report_updates import mise_updates, query_updates, rustup_updates, store_packages
+from dev_tools.report_updates import (
+    mise_updates,
+    query_rustup_updates,
+    query_updates,
+    rustup_updates,
+    store_packages,
+)
 from dev_tools.settings import SettingsError, load_settings, render_settings
 
 
@@ -37,7 +46,7 @@ class FakeRunner:
         if "rev-list" in text:
             output = "0\t0\n"
         if "porcelain" in text:
-            output = ""
+            return {"status": "ok", "line_count": 0, "output": "", "exit_code": 0}
         return {"status": "ok", "output": output, "exit_code": 0}
 
 
@@ -123,6 +132,118 @@ class ReportTests(unittest.TestCase):
         self.assertIsNone(result["ahead"])
         self.assertFalse(any("fetch" in c for c in r.calls))
 
+    def test_git_status_counts_complete_porcelain_beyond_display_limit(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(
+                os.environ,
+                GIT_CONFIG_NOSYSTEM="1",
+                GIT_CONFIG_GLOBAL=os.devnull,
+                GIT_CONFIG_COUNT="0",
+                XDG_CONFIG_HOME=tmp,
+            ),
+        ):
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            for i in range(300):
+                (root / (f"changed-{i:03}-" + "x" * 76 + ".txt")).touch()
+            result = git_report(root, Runner(), False)
+            self.assertEqual(result["dirty_entries"], 300)
+            self.assertEqual(result["worktree"], "dirty")
+            self.assertEqual(result["fetch"]["status"], "skipped")
+
+    def test_count_ignores_stderr_and_failed_status_is_not_clean(self):
+        command = [
+            sys.executable,
+            "-c",
+            "import sys; print('warning', file=sys.stderr); print('file')",
+        ]
+        result = Runner().run(command, count_lines=True)
+        self.assertEqual((result["line_count"], result["output"]), (1, ""))
+        command[-1] += "; sys.exit(1)"
+        failed = Runner().run(command, count_lines=True)
+        self.assertNotIn("line_count", failed)
+        self.assertEqual(failed["output"].strip(), "warning")
+        runner = FakeRunner({"porcelain": {"status": "failed", "output": "error"}})
+        repo = git_report(Path("."), runner, False)
+        self.assertEqual(repo["worktree"], "error")
+        self.assertIsNone(repo["dirty_entries"])
+        self.assertFalse(any("config" in call or "fetch" in call for call in runner.calls))
+
+    def test_wsl_fetch_only_accepts_explicit_user_ssh_exe(self):
+        path = Path(".")
+        with patch("dev_tools.report.os.name", "posix"), patch.dict(os.environ):
+            os.environ.pop("GIT_SSH_COMMAND", None)
+            for value, expected in (
+                ("global\0ssh.exe\0", True),
+                ("global\0ssh\0", False),
+                ("global\0ssh.exe -v\0", False),
+                ("local\0ssh.exe\0", False),
+                ("system\0ssh.exe\0", False),
+            ):
+                runner = FakeRunner({"core.sshCommand": {"status": "ok", "output": value}})
+                git_report(path, runner, True)
+                self.assertEqual(
+                    runner.calls[0][-5:],
+                    ["config", "--show-scope", "--null", "--get", "core.sshCommand"],
+                )
+                self.assertIn("fetch", runner.calls[1])
+                self.assertEqual(runner.options[1]["windows_ssh"], expected)
+            os.environ["GIT_SSH_COMMAND"] = "ssh"
+            runner = FakeRunner()
+            git_report(path, runner, True)
+            self.assertIn("fetch", runner.calls[0])
+
+    @unittest.skipUnless(os.name == "posix", "WSL OpenSSH selection")
+    def test_wsl_resolves_scoped_xdg_client_with_both_user_configs(self):
+        class LocalRunner(Runner):
+            def run(self, command, **options):
+                if "fetch" in command:
+                    self.windows_ssh = options["windows_ssh"]
+                    return {"status": "skipped"}
+                return super().run(command, **options)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(
+                os.environ,
+                HOME=tmp,
+                XDG_CONFIG_HOME=tmp,
+                GIT_CONFIG_NOSYSTEM="1",
+                GIT_CONFIG_COUNT="0",
+            ),
+        ):
+            os.environ.pop("GIT_CONFIG_GLOBAL", None)
+            os.environ.pop("GIT_SSH_COMMAND", None)
+            home = Path(tmp)
+            repo = home / "shared"
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            (home / ".gitconfig").touch()
+            (home / "git").mkdir()
+            (home / "git/config").write_text(
+                '[includeIf "gitdir:shared/.git"]\n path = ./client.inc\n'
+            )
+            (home / "git/client.inc").write_text("[core]\n sshCommand = ssh.exe\n")
+            runner = LocalRunner()
+            git_report(repo, runner, True)
+            self.assertTrue(runner.windows_ssh)
+            subprocess.run(
+                ["git", "config", "--local", "core.sshCommand", "ssh.exe"], cwd=repo, check=True
+            )
+            git_report(repo, runner, True)
+            self.assertFalse(runner.windows_ssh)
+
+    def test_windows_ssh_preserves_noninteractive_strict_host_checking(self):
+        with patch.dict(os.environ):
+            os.environ.pop("GIT_SSH_COMMAND", None)
+            command = [sys.executable, "-c", "import os; print(os.environ['GIT_SSH_COMMAND'])"]
+            for windows, client in ((True, "ssh.exe"), (False, "ssh")):
+                result = Runner().run(command, windows_ssh=windows)
+                self.assertEqual(
+                    result["output"].strip(),
+                    f"{client} -oBatchMode=yes -oStrictHostKeyChecking=yes",
+                )
+
     def test_discovery_bounded_and_skips_dependencies(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -150,8 +271,6 @@ class ReportTests(unittest.TestCase):
     def test_missing_tool_and_real_timeout(self):
         with patch("dev_tools.report.shutil.which", return_value=None):
             self.assertEqual(Runner().run(["unavailable"])["status"], "missing")
-        import sys
-
         result = Runner(1).run([sys.executable, "-c", "import time; time.sleep(10)"])
         self.assertEqual(result["status"], "timeout")
 
@@ -575,8 +694,6 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(runner.calls, [])
 
     def test_runner_honors_shorter_query_timeout(self):
-        import sys
-
         result = Runner(10).run([sys.executable, "-c", "import time; time.sleep(2)"], timeout=0.1)
         self.assertEqual(result["status"], "timeout")
 
@@ -624,18 +741,36 @@ class ReportTests(unittest.TestCase):
         self.assertIsNone(snaps["updates"][0]["installed"])
         self.assertEqual(snaps["updates"][0]["available"], "20260824")
 
+    def test_only_successful_empty_rustup_check_means_no_updates(self):
+        for output in ("", " \r\n"):
+            result = {"status": "ok", "exit_code": 0, "output": output}
+            query_rustup_updates(result)
+            self.assertEqual((result["status"], result["updates"]), ("ok", []))
+        for code in (1, 100):
+            result = {"status": "failed", "exit_code": code, "output": ""}
+            query_rustup_updates(result)
+            self.assertEqual(result["status"], "failed")
+            self.assertNotIn("updates", result)
+        result = {"status": "ok", "exit_code": 0, "output": "unrecognized"}
+        query_rustup_updates(result)
+        self.assertEqual(result["status"], "parse-error")
+
     def test_rustup_update_exit_code_and_mixed_failed_results(self):
+        result = {"status": "failed", "exit_code": 100, "output": "rustup - up to date : 1.29.1\n"}
+        query_rustup_updates(result)
+        self.assertEqual(result["status"], "parse-error")
+        self.assertNotIn("updates", result)
         output = (
             "stable-x86_64-unknown-linux-gnu - update available: "
             "1.98.1 (old 2026-09-01) -> 1.99.0 (new 2026-09-28)\n"
             "rustup - up to date : 1.29.1\n"
         )
         result = {"status": "failed", "exit_code": 100, "output": output}
-        query_updates(result, rustup_updates, success_codes=(0, 100))
+        query_rustup_updates(result)
         self.assertEqual(result["status"], "updates")
         self.assertEqual(result["updates"][0]["available"], "1.99.0")
         result = {"status": "failed", "exit_code": 1, "output": output + "error: unavailable"}
-        query_updates(result, rustup_updates, success_codes=(0, 100))
+        query_rustup_updates(result)
         self.assertEqual(result["status"], "partial")
         self.assertEqual(len(result["updates"]), 1)
 
@@ -676,8 +811,6 @@ class ReportTests(unittest.TestCase):
             self.assertNotIn("updates", result)
 
     def test_runner_only_supplies_explicit_noninteractive_input(self):
-        import sys
-
         result = Runner(5).run(
             [sys.executable, "-c", "import sys; print(repr(sys.stdin.read()))"], input="n\n"
         )

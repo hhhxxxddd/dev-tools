@@ -98,9 +98,12 @@ dev-tools report --json --output report.json
 | wsl | Allow Windows to run enabled mise/APT/Snap/Rustup/npm collectors in the configured distro |
 
 Report refreshes by default and may use the network or update local indexes. It never installs or upgrades software and accepts only built-in collectors.
+
+Git change counts use all stdout lines from `git status --porcelain=v1`. Warnings and report text limits do not affect the count. Use consistent Git line ending settings on both sides of a shared checkout. To use Windows OpenSSH from WSL, scope an `includeIf` in the WSL user's Git configuration to the relevant repositories and set `core.sshCommand = ssh.exe` in the included file. The report switches clients only if the effective value is exactly `ssh.exe` and comes from user configuration. It keeps batch mode and strict host checking enabled. An existing `GIT_SSH_COMMAND` takes precedence.
+
 Explicit collection failures, timeouts, partial results, parse errors or repository discovery issues retain the report and exit 1. Missing optional tools, disabled entries or normal update findings do not themselves count as execution failures.
 `--no-refresh` disables Git fetch, index refresh and mise/Store/Snap/Rustup update queries, but npm update queries may still use the network; remove npm from collectors when those queries are unwanted. npm update queries are skipped when the mise-managed inventory cannot be determined. WSL skips Windows collectors.
-mise, Store, Snap and Rustup update queries provide structured updates. Rustup's update exit code 100 is not a failure, and partial valid results are retained. Unknown response formats are marked parse-error rather than reported as fully up to date.
+mise, Store, Snap and Rustup update queries provide structured updates. A successful Rustup check with empty output yields an empty update list. Exit code 100 requires at least one recognizable update entry. Otherwise the report flags an error. Partial results are retained. Unrecognized nonempty output from a successful check is marked parse-error.
 Store's `discovery` retains the raw bulk output and candidates; `checks` retains each query's status, raw output and `update_available` verdict (true/false/null). Rejected bulk confirmation input, incomplete candidate counts, or failed/timed-out verification mark the collector partial; unverified apps are neither included in updates nor reported as current. Text reports show confirmation results rather than repeating bulk false positives.
 
 ## SSH

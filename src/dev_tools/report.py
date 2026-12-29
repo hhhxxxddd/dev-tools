@@ -16,8 +16,8 @@ from .presentation import label as display_label
 from .report_store import collect_store_updates
 from .report_updates import (
     mise_updates,
+    query_rustup_updates,
     query_updates,
-    rustup_updates,
     snap_packages,
 )
 from .settings import Settings, load_settings, native_path
@@ -53,6 +53,8 @@ class Runner:
         cwd: Path | None = None,
         input: str | None = None,
         timeout: float | None = None,
+        windows_ssh: bool = False,
+        count_lines: bool = False,
     ) -> dict:
         started = time.monotonic()
         executable = shutil.which(command[0])
@@ -76,7 +78,8 @@ class Runner:
                 f"& {quoted}; exit $LASTEXITCODE",
             ]
         env = os.environ.copy()
-        env.setdefault("GIT_SSH_COMMAND", "ssh -oBatchMode=yes -oStrictHostKeyChecking=yes")
+        ssh = "ssh.exe" if windows_ssh else "ssh"
+        env.setdefault("GIT_SSH_COMMAND", f"{ssh} -oBatchMode=yes -oStrictHostKeyChecking=yes")
         env.update(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never", NO_COLOR="1", CI="1")
         try:
             process = subprocess.Popen(
@@ -85,11 +88,11 @@ class Runner:
                 env=env,
                 stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
+                stderr=subprocess.PIPE if count_lines else subprocess.STDOUT,
                 start_new_session=os.name != "nt",
             )
             try:
-                output, _ = process.communicate(
+                output, errors = process.communicate(
                     input=input.encode() if input is not None else None,
                     timeout=self.timeout if timeout is None else timeout,
                 )
@@ -103,14 +106,23 @@ class Runner:
                     )
                 else:
                     os.killpg(process.pid, signal.SIGKILL)
-                output, _ = process.communicate()
+                output, errors = process.communicate()
                 status = "timeout"
-            return {
+            result = {
                 "status": status,
                 "exit_code": process.returncode,
-                "output": scrub(decode_output(output)),
                 "seconds": round(time.monotonic() - started, 2),
             }
+            if count_lines:
+                # Porcelain v1 quotes embedded newlines. Count stdout before scrubbing
+                # or truncation, without counting diagnostics or retaining filenames.
+                if status == "ok":
+                    result["line_count"] = output.count(b"\n") + int(
+                        bool(output) and not output.endswith(b"\n")
+                    )
+                output = errors if status != "ok" else b""
+            result["output"] = scrub(decode_output(output))
+            return result
         except OSError as exc:
             return {"status": "failed", "output": scrub(str(exc)), "seconds": 0}
 
@@ -154,7 +166,7 @@ def discover(roots: list[str], depth: int, limit: int = 256) -> tuple[list[Path]
 
 
 def git_report(path: Path, runner: Runner, refresh: bool) -> dict:
-    def git(*args: str) -> dict:
+    def git(*args: str, **options) -> dict:
         return runner.run(
             [
                 "git",
@@ -168,10 +180,19 @@ def git_report(path: Path, runner: Runner, refresh: bool) -> dict:
                 *args,
             ],
             cwd=path,
+            **options,
         )
 
-    fetch = git("fetch", "--all", "--no-recurse-submodules") if refresh else {"status": "skipped"}
-    worktree = git("status", "--porcelain=v1")
+    fetch = {"status": "skipped"}
+    if refresh:
+        windows_ssh = False
+        if os.name != "nt" and "GIT_SSH_COMMAND" not in os.environ:
+            # --global can skip the XDG file when ~/.gitconfig also exists.
+            # Only accept the exact user-scoped selection, never a repo command.
+            client = git("config", "--show-scope", "--null", "--get", "core.sshCommand")
+            windows_ssh = client["status"] == "ok" and client["output"] == "global\0ssh.exe\0"
+        fetch = git("fetch", "--all", "--no-recurse-submodules", windows_ssh=windows_ssh)
+    worktree = git("status", "--porcelain=v1", count_lines=True)
     upstream = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
     tracking, ahead, behind = "no-upstream", None, None
     if upstream["status"] == "ok":
@@ -189,7 +210,7 @@ def git_report(path: Path, runner: Runner, refresh: bool) -> dict:
                 if behind
                 else "even"
             )
-    dirty = len(worktree["output"].splitlines()) if worktree["status"] == "ok" else None
+    dirty = worktree.get("line_count") if worktree["status"] == "ok" else None
     return {
         "name": path.name,
         "fetch": fetch,
@@ -346,7 +367,7 @@ def _collect_report(
                 rustup = type(settings.path)(cargo_home) / "bin" / "rustup.exe"
                 command = [str(rustup) if rustup.is_file() else "rustup", "check"]
                 rust = run("rustup_updates", command)
-                query_updates(rust, rustup_updates, success_codes=(0, 100))
+                query_rustup_updates(rust)
             if native_wsl or "wsl" in enabled:
                 # No profiles, Windows executables, or installer are invoked.
                 probe = (
@@ -361,7 +382,7 @@ def _collect_report(
                 rust = run(name, [*wsl, "env", "LC_ALL=C", "sh", "-c", probe])
                 if rust.get("exit_code") == 127:
                     rust["status"] = "missing"
-                query_updates(rust, rustup_updates, success_codes=(0, 100))
+                query_rustup_updates(rust)
         else:
             skip("rustup_updates", t("已禁用刷新"))
             if os.name == "nt" and "wsl" in enabled:
