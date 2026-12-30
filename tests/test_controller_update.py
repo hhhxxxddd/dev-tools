@@ -53,6 +53,7 @@ class ControllerUpdateTests(unittest.TestCase):
         for environment in ("windows", "wsl"):
             with self.subTest(environment=environment):
                 engine, self.path = self.fixture(environment)
+                engine.pause_builds(True)
                 original = set(engine.backend.running)
                 with (
                     patch("builtins.input", return_value="Y"),
@@ -74,6 +75,7 @@ class ControllerUpdateTests(unittest.TestCase):
                         0,
                     )
                 self.assertEqual(engine.backend.running, original)
+                self.assertTrue(engine.intent()["build_paused"])
                 self.assertNotIn("start:web", engine.backend.events)
                 self.assertNotIn("start:__sync", engine.backend.events)
                 self.assertEqual(read_json(self.path)["phase"], "restored")

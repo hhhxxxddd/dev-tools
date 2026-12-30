@@ -243,6 +243,20 @@ Automatic maintenance uses service declarations, `prepare` task references, work
 
 `list --all` queries both environments concurrently and displays Windows first. For active WSL projects, the list can reuse a declaration fingerprint from the same sync session for up to 6 seconds. A missing monitor, expired record or busy Git operation triggers recomputation. `status`, `check` and pre-execution validation always check fresh inputs.
 
+### Pause and resume automatic builds
+
+```shell
+dev-tools build demo --pause
+dev-tools status demo
+dev-tools build demo --resume
+```
+
+These commands apply to a running project in the current environment. Add `-e win` or `-e wsl` to target the other environment. Pause waits up to 15 seconds for the operation lock. Retry if the project is busy. Once confirmed, running instances stay up while the monitors suspend synchronization, preparation, automatic builds and switching. An application's own file watcher can still react to edits.
+
+Run `dev-tools build demo --service desktop` for one explicit build and switch while staying paused. The options `--pause`, `--resume` and `--service` are mutually exclusive. On resume the monitor asynchronously processes the latest state, skipping changes already built. Repeating pause or resume has no additional effect. `stop` clears the pause. Check `build_paused` in `status --json`.
+
+Native apps can opt into [safe hot restart and readiness checks](project-config.en.md#safe-hot-restart-for-native-apps). Register separate worktrees under distinct names to isolate test instances.
+
 ### Rust / Cargo
 
 Run these commands in a long-running service project with `Cargo.toml` and `src/main.rs`. This example uses an existing native Cargo, rustc and linker. Omit `--toolchain system` on the first line when the root mise or Rust toolchain file declares a version. Registration and process control in WSL require root privileges.

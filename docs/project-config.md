@@ -359,12 +359,78 @@ dev-tools 会为成功完成的构建记录监控范围内的源码指纹。`che
 
 空闲时同步轮询的等待从 0.75 秒逐步增加到最多 3 秒；原生文件监控从 0.5 秒增加到最多 1.5 秒，发现变化后恢复快速检查，扫描和构建耗时另计。WSL 同步进程将 Git/依赖指纹检查结果写入原生状态目录，监控进程复用新鲜结果；结果缺失、超过 6 秒、属于上次启动或早于本次维护时重新检查。文件变化触发构建或维护前，再次直接确认 Git 和依赖状态，避免缓存掩盖刚开始的 checkout。仍定期完整扫描依赖声明与同步范围，包含新增、删除、升级和未提交文件；不依赖跨文件系统的文件事件通知。rsync 的文件变化、目录创建或删除决定快速轮询，仅目录元数据变化不维持快速轮询；不改变 include/exclude、原生编译目录或依赖准备流程。空闲后的首个改动可能多等几秒。
 
-源码构建保持进程运行；资源和结构构建停止受影响服务与依赖方，完成后恢复。
+默认情况下，源码构建保持进程运行，资源和结构构建停止受影响服务与依赖方，完成后恢复。
 分支构建同步源码、执行准备任务和结构构建，使用已经准备的运行时。
 手动执行 `dev-tools build [NAME]` 进行完整构建，或用 `--service SERVICE` 只构建指定服务。
 源码、资源和结构变化由后台自动分类，无需手动指定类型。完整构建刷新项目依赖并执行结构构建；指定服务时停止并恢复受影响服务及依赖方。
 服务局部构建保留原有准备指纹。运行时版本变化、模块重新发现或锁文件需要解析时，先执行 `start` 或 `prepare`，构建不会把未安装的版本标为已准备。
 Compose 镜像只在未指定服务的完整构建中重建。
+
+### 原生应用安全热重启
+
+适用于能从独立副本运行的 Windows EXE 或 Linux ELF 程序，与语言和构建工具无关。下面用已安装的 GCC 编译单文件 C 应用。示例应用需要实现下文的就绪回执，如仅检查进程启动，可删去 `[services.desktop.health]` 整段。自动生成的项目配置保留原行为。
+
+```toml
+schema = 1
+name = "demo"
+toolchain = "system"
+discovery = "manual"
+
+[tasks.compile]
+command = ["gcc", "src/main.c", "-o", "{build_dir}/demo{exe}"]
+role = "build"
+
+[services.desktop]
+command = ["{artifact}"]
+restart = "never"
+
+[services.desktop.health]
+ready_file = true
+timeout = 30
+
+[builds.desktop]
+watch = ["src"]
+extensions = [".c", ".h"]
+resources = []
+structural = []
+source_task = "compile"
+resource_task = "compile"
+structural_task = "compile"
+restart_artifact = "{build_dir}/demo{exe}"
+```
+
+#### 隔离目录和启动标识
+
+用不同名称分别注册工作树。例如在体验树中执行 `dev-tools register . --name demo-preview`，之后执行 `dev-tools start demo-preview`。下列值由本机注册生成。任务和服务可在命令数组和 `env` 值里使用占位符，Shell 脚本直接读取环境变量。
+
+| 占位符 | 环境变量 | 用途 |
+|---|---|---|
+| `{project_id}` | `DEV_TOOLS_PROJECT_ID` | 本机注册标识，改名后不变，可区分不同工作树的会话 |
+| `{state_dir}` | `DEV_TOOLS_STATE_DIR` | 应用独享的可写状态目录，与控制器内部文件分开 |
+| `{build_dir}` | `DEV_TOOLS_BUILD_DIR` | 工作区外的原生构建目录，供构建工具输出和复用缓存 |
+
+`restart_artifact` 可指向工作区相对路径或以 `{build_dir}/` 开头的路径，拒绝任意绝对路径和目录越界。例如 Cargo 项目可在构建任务中设置 `env = { CARGO_TARGET_DIR = "{build_dir}" }`，对应产物为 `{build_dir}/debug/demo{exe}`。
+
+#### 确认就绪与识别回退
+
+进程服务开启 `health.ready_file = true` 后，应用在真正可操作时将以下 JSON 写入 `DEV_TOOLS_READY_FILE` 指定的文件。建议先写临时文件再原子替换，保留文件直到退出。值取自环境变量，示例中的英文名称不能原样照抄。
+
+```json
+{"instance":"<DEV_TOOLS_INSTANCE_ID>","generation":"<DEV_TOOLS_GENERATION>"}
+```
+
+回执为不超过 4 KiB 的 UTF-8 普通文件。每次启动分配新实例标识，每次发布运行副本分配新代次。两项必须同时匹配，若还配置了 TCP 或 HTTP 探针，也必须通过。普通进程没有运行副本时，代次等于实例标识。
+
+`dev-tools status demo --json` 的 `services.desktop` 提供 `ready`、`instance` 和 `generation`。回退成功时，`recovery.rollback.desktop` 记录 `failed_generation` 和 `restored_generation`。旧副本恢复时实例标识改变、代次恢复，项目仍报告本轮构建失败。新实例超时但仍存活时，先检查并手动关闭，不强制覆盖。
+
+#### 切换规则
+
+- `restart_artifact` 相对原生工作区根目录，`{exe}` 在 Windows 展开为 `.exe`，在 WSL 为空。该字段隐含 `restart_on_change = true`，不能同时设为 `false`。仅支持 `process` 和 `restart = "never"`。命令数组中必须有且仅有一个独立的 `{artifact}` 参数。包装脚本必须运行该路径并等待程序退出。
+- 构建任务照常使用增量缓存。dev-tools 在本机项目状态目录轮换两份可执行文件，只复制主程序。资源和动态库需能从工作目录或其他稳定路径加载。构建任务应避免覆盖旧实例正在读取的数据。编译失败、产物缺失或构建期间源码变化时保留旧进程。
+- Windows 只向当前服务进程组中唯一匹配运行副本、可见且可用的主窗口发送 `WM_CLOSE`。WSL 只向当前会话中唯一匹配且安装了 `SIGTERM` 处理器的进程发送该信号。应用负责提示保存、拒绝退出和恢复编辑状态。
+- 无法确认目标或 15 秒内未正常退出时，暂缓切换，不强杀，也不对同一轮保存反复请求关闭。可继续修改源码，或用 `dev-tools build demo --service desktop` 重试。手动关窗后用 `dev-tools start demo` 再启动。通过 `dev-tools status demo` 和 `dev-tools logs demo --task compile` 检查失败原因。
+- 确认退出后才切换副本并恢复运行中的依赖方。启动检查失败且新实例已退出时尝试恢复上一份副本。没有配置健康探针时只能判断进程启动，无法保证界面可用。重启会丢失未持久化的进程内状态。
+- 依赖、锁文件或配置变化需要重新准备且涉及运行中的受保护服务时，先保存并关闭应用。显式 `stop`、`restart` 保持原有停止行为，执行前请保存工作。
 
 ## 验证与修改流程
 

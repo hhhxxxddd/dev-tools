@@ -29,6 +29,9 @@ class Executor:
         environment.update(
             DEV_TOOLS_SOURCE_ROOT=str(self.binding.source),
             DEV_TOOLS_PROJECT_ROOT=str(self.binding.workspace),
+            DEV_TOOLS_PROJECT_ID=self.binding.project_id,
+            DEV_TOOLS_STATE_DIR=str(self.binding.app_dir),
+            DEV_TOOLS_BUILD_DIR=str(self.binding.build_dir),
         )
         if self.spec.toolchain == "mise":
             protected = mise_environment(self.binding.source, self.binding.workspace)
@@ -62,6 +65,13 @@ class Executor:
         cwd = within(root, workdir)
         options = options or {}
         replacements = {"{python}": self.backend.python_command}
+        paths = {
+            "{exe}": ".exe" if self.binding.environment == "windows" else "",
+            "{build_dir}": str(self.binding.build_dir),
+            "{state_dir}": str(self.binding.app_dir),
+            "{project_id}": self.binding.project_id,
+        }
+        replacements.update(paths)
         python_root = within(root, str(options.get("python", {}).get("root", workdir)))
         replacements["{venv_python}"] = str(self.backend.venv_python(python_root))
         from .drivers import maven_runtime
@@ -83,7 +93,12 @@ class Executor:
                 if command.shell == "pwsh"
                 else ["bash", "-c", command.script]
             )
-        environment = self.user_environment({**maven_env, **(additions or {})})
+        declared = dict(additions or {})
+        for key, value in declared.items():
+            for placeholder, replacement in paths.items():
+                value = value.replace(placeholder, replacement)
+            declared[key] = value
+        environment = self.user_environment({**maven_env, **declared})
         if (
             self.spec.toolchain == "system"
             and argv[0] in {"cargo", "rustc"}

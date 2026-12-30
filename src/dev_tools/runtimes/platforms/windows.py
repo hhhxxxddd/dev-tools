@@ -34,6 +34,11 @@ class WindowsBackend(Backend):
 
         guard_worker()
 
+    def request_close(self, child: subprocess.Popen, artifact: Path) -> bool:
+        from .windows_job import close_window
+
+        return child.poll() is None and close_window(artifact)
+
     def _native(self, action: str, path: Path) -> dict:
         result = run_process(
             [

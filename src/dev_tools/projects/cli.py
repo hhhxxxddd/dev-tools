@@ -482,6 +482,10 @@ def emit(payload: dict, as_json: bool) -> None:
 
         print(t("项目声明（TOML）："))
         print(render_toml(payload["project"]))
+    if payload.get("build_paused"):
+        print(t("  自动构建与切换已暂停"))
+    elif payload["action"] == "build" and "build_paused" in payload:
+        print(t("  自动构建与切换已恢复"))
     if "services" in payload:
         from datetime import datetime
 
@@ -511,6 +515,24 @@ def emit(payload: dict, as_json: bool) -> None:
             optional = f" [{t('optional')}]" if not value.get("required", True) else ""
             print(
                 f"  {name}{optional}：{status_label(value['phase'])}（{status_label(value['health'])}）"
+            )
+            if value.get("generation"):
+                print(
+                    t(
+                        "    运行代次：{generation}，实例：{instance}",
+                        generation=value["generation"],
+                        instance=value.get("instance", "-"),
+                    )
+                )
+        for name, item in ((payload.get("recovery") or {}).get("rollback") or {}).items():
+            print(
+                warning(
+                    t(
+                        "  {name} 已回退至代次 {generation}",
+                        name=name,
+                        generation=item["restored_generation"],
+                    )
+                )
             )
         emit_diagnostics(payload, detailed=True)
         emit_access(payload)
@@ -671,8 +693,11 @@ def _run(args: argparse.Namespace) -> int:
             validate_name(worker)
         return run_worker(engine_for(environment, name), worker)
     args.name = registry.resolve_name(args.name)
+    pause = getattr(args, "pause", None)
     engine = engine_for(
-        environment, args.name, allow_stale=action in {"stop", "unregister", "logs"}
+        environment,
+        args.name,
+        allow_stale=action in {"stop", "unregister", "logs"} or pause is not None,
     )
     if action in {"check", "prepare"}:
         plan = engine.plan(force=True)
@@ -697,7 +722,11 @@ def _run(args: argparse.Namespace) -> int:
         )
         return 0
     elif action == "build":
-        engine.rebuild(service=args.service)
+        if pause is None:
+            engine.rebuild(service=args.service)
+        else:
+            engine.pause_builds(pause)
+            payload["build_paused"] = pause
     elif action == "logs":
         engine.logs(
             getattr(args, "service_option", None) or args.service,
@@ -804,13 +833,29 @@ def add_commands(commands) -> None:
                 help=t("以 JSON 输出准备计划") if action == "check" else t("以 JSON 输出结果"),
             )
         if action in {"start", "restart", "build"}:
-            command.add_argument(
+            target = command.add_mutually_exclusive_group() if action == "build" else command
+            target.add_argument(
                 "--service",
                 metavar=t("服务名"),
                 help=t("重启指定服务和运行中的依赖方，省略时保留当前服务选择")
                 if action == "restart"
                 else t("仅操作指定服务；启动时包含其依赖，省略时操作全部服务"),
             )
+            if action == "build":
+                target.add_argument(
+                    "--pause",
+                    dest="pause",
+                    action="store_const",
+                    const=True,
+                    help=t("暂停项目自动构建、维护和切换，保留当前实例"),
+                )
+                target.add_argument(
+                    "--resume",
+                    dest="pause",
+                    action="store_const",
+                    const=False,
+                    help=t("恢复自动维护，合并处理暂停期间的改动"),
+                )
         if action == "start":
             command.add_argument(
                 "--all",

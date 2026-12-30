@@ -6,10 +6,13 @@ import os
 import signal
 import subprocess
 import time
+import uuid
 from threading import Event
 
 from ..i18n import error_detail, message
 from .drivers import compose_command, spring_classpath
+from .health import ready_path
+from .hot_restart import handle_request, launch_command, request_path
 from .logfiles import failure_codes, rotate_log
 from .models import ProjectError
 from .monitoring import sync_loop, watch_loop
@@ -65,17 +68,32 @@ def run_worker(engine, name: str) -> int:
         while not stop.is_set():
             child = None
             try:
-                command = (
-                    compose_command(engine.binding, service, "up", "--no-build", "--remove-orphans")
-                    if service.driver == "compose"
-                    else service.command
-                )
+                command, artifact = launch_command(engine, service)
+                if service.driver == "compose":
+                    command = compose_command(
+                        engine.binding, service, "up", "--no-build", "--remove-orphans"
+                    )
                 classpath = spring_classpath(engine.binding, engine.backend, service)
+                identity = {}
+                additions = dict(service.env)
+                if artifact or service.health.get("ready_file"):
+                    instance = uuid.uuid4().hex
+                    generation = (
+                        engine.state().get("artifact_generations", {}).get(name)
+                        if artifact
+                        else None
+                    )
+                    identity = {"instance": instance, "generation": generation or instance}
+                    additions.update(
+                        DEV_TOOLS_INSTANCE_ID=instance, DEV_TOOLS_GENERATION=identity["generation"]
+                    )
+                    if service.health.get("ready_file"):
+                        additions["DEV_TOOLS_READY_FILE"] = str(ready_path(engine.binding, name))
                 argv, cwd, environment = engine.executor.resolve(
                     command,
                     workdir=service.workdir,
                     options=service.options,
-                    additions=service.env,
+                    additions=additions,
                     spring_classpath=classpath,
                 )
                 log.flush()
@@ -89,15 +107,22 @@ def run_worker(engine, name: str) -> int:
                     **engine.backend.child_options(),
                 )
                 started = time.monotonic()
+                request = request_path(engine.binding, identity["instance"]) if artifact else None
                 phase(
                     "running",
                     pid=child.pid,
                     log_start=log_start,
                     last_failure=last_failure,
                     restart_count=restart_count,
+                    **identity,
                 )
                 while child.poll() is None and not stop.wait(0.2):
-                    pass
+                    if request:
+                        try:
+                            handle_request(engine.backend, child, artifact, request)
+                        except (OSError, ValueError) as exc:
+                            # Failure to deliver a close request must never kill the application.
+                            log.write(f"{exc}\n")
                 if stop.is_set():
                     engine.backend.terminate_child(child)
                     phase("stopped")

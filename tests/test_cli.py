@@ -28,6 +28,7 @@ class CliTests(unittest.TestCase):
         for command, chinese, english in (
             ("start", "启动所选环境的全部项目", "Start all projects"),
             ("restart", "重启指定服务", "Restart a service"),
+            ("build", "暂停项目自动构建", "Pause automatic builds"),
             ("self", "确认停止受影响项目", "Confirm stopping"),
             ("upgrade", "确认停止受影响项目", "Confirm stopping"),
         ):
@@ -50,6 +51,8 @@ class CliTests(unittest.TestCase):
             ["sync", "demo"],
             ["self", "install"],
             ["build", "demo", "--kind", "source"],
+            ["build", "demo", "--pause", "--resume"],
+            ["build", "demo", "--pause", "--service", "api"],
             ["init", "--dry-run"],
             ["prepare", "demo", "--dry-run"],
             ["check", "demo", "--dry-run"],

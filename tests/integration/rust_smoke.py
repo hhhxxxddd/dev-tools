@@ -10,10 +10,48 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from pathlib import Path
 
+COOPERATIVE_EXIT = r"""
+fn can_close() -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    shared::MSG != b"v1" || ASKED.swap(true, Ordering::SeqCst)
+}
+#[cfg(windows)]
+fn listen() {
+    #[link(name="user32")]
+    extern "system" {
+        fn CreateWindowExA(ex:u32, class:*const u8, title:*const u8, style:u32,
+            x:i32,y:i32,w:i32,h:i32,parent:usize,menu:usize,module:usize,data:usize) -> usize;
+        fn GetMessageA(msg:*mut usize, window:usize, first:u32, last:u32) -> i32;
+    }
+    unsafe {
+        // Off-screen, no activation, no taskbar entry.
+        let window = CreateWindowExA(0x08000080, b"STATIC\0".as_ptr(), b"smoke\0".as_ptr(),
+            0x90000000, -9000,-9000,1,1,0,0,0,0);
+        assert_ne!(window, 0);
+        let mut msg = [0usize; 12];
+        while GetMessageA(msg.as_mut_ptr(), window, 0x10, 0x10) > 0 {
+            if can_close() { break; }
+        }
+        std::process::exit(0);
+    }
+}
+#[cfg(unix)]
+fn listen() {
+    extern "C" {
+        fn signal(sig:i32, handler:extern "C" fn(i32)) -> usize;
+        fn _exit(status:i32) -> !;
+    }
+    extern "C" fn close(_:i32) { if can_close() { unsafe { _exit(0) } } }
+    unsafe { signal(15, close); }
+}
+"""
 
-def smoke():
+
+def smoke(*, safe=False):
     platform = "win" if os.name == "nt" else "wsl"
     repository = Path(__file__).resolve().parents[2]
     with tempfile.TemporaryDirectory(prefix="dev-tools-rust-") as tmp:
@@ -101,8 +139,22 @@ fn main() {
     for mut socket in server.incoming().flatten() { let _ = socket.write_all(shared::MSG); }
 }
 """.replace("PORT", str(port))
+        if safe:
+            code = COOPERATIVE_EXIT + code.replace(
+                "fn main() {", "fn main() { std::thread::spawn(listen);"
+            )
         main.write_text(code)
         invoke("init", "--toolchain", "system", "--name", name)
+        if safe:
+            sys.path.insert(0, str(repository / "src"))
+            from dev_tools.projects.config import render_toml
+
+            config = source / "dev-tools.toml"
+            raw = tomllib.loads(config.read_text(encoding="utf-8"))
+            raw["discovery"] = "manual"
+            raw["services"]["rust-api"].update(command=["{artifact}"], restart="never")
+            raw["builds"]["rust-api"]["restart_artifact"] = "target/debug/server{exe}"
+            config.write_text(render_toml(raw), encoding="utf-8")
         invoke("register", ".")
         try:
             plan = invoke("check")
@@ -111,13 +163,31 @@ fn main() {
             first = await_version(b"v1")
             assert (source / "Cargo.lock").is_file()
             assert (source / "target").exists() == (platform == "win")
+            if safe:
+                library.write_text('compile_error!("expected smoke failure");')
+                deadline = time.monotonic() + 45
+                while not (invoke("status").get("recovery") or {}).get("error"):
+                    assert time.monotonic() < deadline, "did not observe failed build"
+                    time.sleep(0.5)
+                with socket.create_connection(("127.0.0.1", port), timeout=1) as connection:
+                    assert connection.recv(32) == b"v1"
+                assert invoke("status")["services"]["rust-api"]["pid"] == first
+                library.write_text('pub const MSG: &[u8] = b"declined";\n')
+                deadline = time.monotonic() + 75
+                while not (invoke("status").get("recovery") or {}).get("deferred_inputs"):
+                    assert time.monotonic() < deadline, "did not observe deferred restart"
+                    time.sleep(0.5)
+                assert invoke("status")["services"]["rust-api"]["pid"] == first
+                with socket.create_connection(("127.0.0.1", port), timeout=1) as connection:
+                    assert connection.recv(32) == b"v1"
             library.write_text('pub const MSG: &[u8] = b"v22";\n')
             second = await_version(b"v22")
-            main.write_text(code.replace("shared::MSG", 'b"v333"'))
+            main.write_text(code.replace("write_all(shared::MSG)", 'write_all(b"v333")'))
             third = await_version(b"v333")
             assert len({first, second, third}) == 3
             print(
                 platform,
+                "safe restart" if safe else "default",
                 "Cargo.lock, shared library and binary reload passed",
                 first,
                 second,
@@ -129,4 +199,4 @@ fn main() {
 
 
 if __name__ == "__main__":
-    smoke()
+    smoke(safe="--safe" in sys.argv)

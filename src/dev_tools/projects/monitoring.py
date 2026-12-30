@@ -202,6 +202,13 @@ def git_snapshot(executor) -> dict[str, str | bool]:
         return {}
 
 
+def _sync_blocked(state):
+    recovery = state.get("recovery") or {}
+    # A running isolated image does not consume compiler output. Let fixes
+    # reach WSL immediately even during the failed-build retry backoff.
+    return bool(recovery and not recovery.get("live_build"))
+
+
 def sync_loop(engine, stop: Event, ready=lambda: None) -> None:
     from ..runtimes.platforms.locking import operation_lock
 
@@ -213,6 +220,9 @@ def sync_loop(engine, stop: Event, ready=lambda: None) -> None:
         intent = engine.intent()
         if intent and not intent.get("running"):
             return
+        if intent.get("build_paused"):
+            poll.update(False)
+            continue
         try:
             current, revision = source_snapshot(engine)
             write_json(
@@ -230,9 +240,13 @@ def sync_loop(engine, stop: Event, ready=lambda: None) -> None:
             changed = observation != previous_observation
             previous_observation = observation
             if (
-                state.get("recovery")
+                _sync_blocked(state)
                 or current.get("busy")
-                or (engine.spec.rebuild_on_branch and current != state.get("git", {}))
+                or (
+                    not state.get("recovery")
+                    and engine.spec.rebuild_on_branch
+                    and current != state.get("git", {})
+                )
                 or state.get("prepared_revision") != revision
             ):
                 poll.update(changed)
@@ -245,7 +259,7 @@ def sync_loop(engine, stop: Event, ready=lambda: None) -> None:
                     poll.update(True)
                     continue
                 state = engine.state()
-                if state.get("recovery") or state.get("prepared_revision") != revision:
+                if _sync_blocked(state) or state.get("prepared_revision") != revision:
                     poll.update(True)
                     continue
                 if loaded_revision != revision:
@@ -275,6 +289,9 @@ def watch_loop(engine, stop: Event, ready=lambda: None) -> None:
     settled_since = time.monotonic()
     retry_after = 0.0
     fresh_after = 0.0
+    deferred_at = None
+    resume_id = None
+    resumed = False
     try:
         # A valid handover already carries the pre-replacement baseline and lets
         # the ordinary watcher classify changes without an unnecessary restart.
@@ -293,6 +310,15 @@ def watch_loop(engine, stop: Event, ready=lambda: None) -> None:
         intent = engine.intent()
         if intent and not intent.get("running"):
             return
+        if intent.get("build_paused"):
+            poll.update(False)
+            continue
+        if intent.get("resume_id") != resume_id:
+            resume_id = intent.get("resume_id")
+            resumed = True
+            retry_after = 0.0
+            fresh_after = settled_since = time.monotonic()
+            poll.update(True)
         try:
             current_git, current_revision = source_snapshot(engine, shared=True, since=fresh_after)
             current_files = {
@@ -318,9 +344,66 @@ def watch_loop(engine, stop: Event, ready=lambda: None) -> None:
             observed_revision = current_revision
             settled_since = time.monotonic()
             retry_after = 0.0
+            deferred_at = None
             continue
         state = engine.state()
+        if resumed and time.monotonic() - settled_since < 1.5:
+            continue
+        if resumed:
+            # Explicit builds are still allowed while paused. Consume edits
+            # covered by them, keeping the original baseline for pending edits.
+            if current_revision == state.get("prepared_revision"):
+                try:
+                    stale = stale_builds(
+                        engine.spec,
+                        build_inputs(engine.spec, engine.binding, engine.executor),
+                        state,
+                    )
+                except ValueError, OSError:
+                    stale = current_files.keys()
+                snapshots = {
+                    key: snapshots.get(key, {}) if key in stale else value
+                    for key, value in current_files.items()
+                }
+            resumed = False
         recovery = state.get("recovery") or {}
+        deferred = recovery.get("deferred_inputs")
+        if deferred and current_revision == state.get("prepared_revision"):
+            # Do not issue another close prompt for the same save, including
+            # after a manual build or a monitor handover.
+            try:
+                target = recovery.get("service")
+                unchanged = deferred_at == recovery.get("updated_at")
+                if not unchanged:
+                    inputs = build_inputs(engine.spec, engine.binding, engine.executor)
+                    unchanged = (
+                        inputs.get(target) == deferred.get(target) if target else inputs == deferred
+                    )
+                if unchanged:
+                    deferred_at = recovery.get("updated_at")
+                    if not target or not any(
+                        files != snapshots.get(name)
+                        for name, files in current_files.items()
+                        if name != target
+                    ):
+                        poll.update(False)
+                        continue
+                    snapshots[target] = current_files[target]
+                    recovery = {}
+                    check_initial_build = False
+                    retry_after = 0.0
+            except (ValueError, OSError) as exc:
+                if time.monotonic() >= retry_after:
+                    print(t("自动维护待处理：{error}", error=str(exc)), flush=True)
+                    retry_after = time.monotonic() + 30
+                continue
+        elif deferred_at is not None and not recovery:
+            # A manual retry may have switched the image while this monitor
+            # was waiting. Consume only inputs actually covered by that build.
+            check_initial_build = True
+            deferred_at = None
+            retry_after = 0.0
+            snapshots = current_files
         initial_stale = ()
         if check_initial_build:
             try:
@@ -362,7 +445,14 @@ def watch_loop(engine, stop: Event, ready=lambda: None) -> None:
                 or branch_changed
                 or initial_stale
             ):
-                engine.maintain(structural=bool(branch_changed or initial_stale))
+                if (
+                    current_revision == state.get("prepared_revision")
+                    and recovery.get("operation") not in {"prepare", "start"}
+                    and any(p.restart_artifact for p in engine.spec.builds)
+                ):
+                    engine.rebuild(kind="structural", lock_timeout=0)
+                else:
+                    engine.maintain(structural=bool(branch_changed or initial_stale))
                 engine.save(git=current_git)
                 check_initial_build = False
                 snapshots = {
@@ -374,7 +464,7 @@ def watch_loop(engine, stop: Event, ready=lambda: None) -> None:
                 fresh_after = time.monotonic()
                 settled_since = time.monotonic()
             elif recovery.get("operation") == "build" and recovery.get("service") is None:
-                engine.rebuild(kind="branch", lock_timeout=0)
+                engine.rebuild(kind=recovery.get("kind", "branch"), lock_timeout=0)
                 engine.save(git=current_git)
                 snapshots = {
                     policy.service: file_snapshot(watch_root, policy)
@@ -387,10 +477,21 @@ def watch_loop(engine, stop: Event, ready=lambda: None) -> None:
                         snapshots.get(policy.service, {}), current_files[policy.service], policy
                     )
                     if recovery.get("service") == policy.service:
-                        kind = recovery.get("kind", kind)
+                        previous = recovery.get("kind")
+                        if not kind or not policy.restart_artifact:
+                            kind = previous or kind
+                        elif previous and previous != kind:
+                            kind = "structural"
                     if kind:
                         engine.rebuild(service=policy.service, kind=kind, lock_timeout=0)
-                        snapshots[policy.service] = file_snapshot(watch_root, policy)
+                        after = file_snapshot(watch_root, policy)
+                        if policy.restart_artifact and after != current_files[policy.service]:
+                            # A native sync may only have corrected timestamps.
+                            # Retain the old baseline for actual edits during handover.
+                            inputs = build_inputs(engine.spec, engine.binding, engine.executor)
+                            if policy.service in stale_builds(engine.spec, inputs, engine.state()):
+                                after = current_files[policy.service]
+                        snapshots[policy.service] = after
                         fresh_after = time.monotonic()
             retry_after = 0.0
         except (ValueError, OSError) as exc:

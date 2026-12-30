@@ -109,6 +109,7 @@ class CliContractTests(unittest.TestCase):
                 "summary",
                 "diagnostics",
                 "desired_running",
+                "build_paused",
                 "state",
                 "last_started_at",
                 "last_failure_at",
@@ -120,6 +121,7 @@ class CliContractTests(unittest.TestCase):
         self.assertEqual(value["action"], "status")
         self.assertEqual(value["environment"], "windows")
         self.assertFalse(value["ready"])
+        self.assertFalse(value["build_paused"])
         self.assertFalse(value["prepared"])
         self.assertIsNone(value["healthy"])
         self.assertEqual(value["services"]["api"]["phase"], "stopped")

@@ -217,6 +217,7 @@ def restore_receipt(path):
                         running=True,
                         selected=previous.get("selected", list(services)),
                         expected=paused,
+                        build_paused=previous.get("build_paused") is True,
                     )
                 except ProjectError:
                     if engine.intent() == paused:

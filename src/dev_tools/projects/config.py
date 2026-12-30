@@ -218,8 +218,14 @@ def parse_project(raw: dict[str, Any], platform: str) -> ProjectSpec:
         if driver == "process" and not command.argv and not command.script:
             raise ProjectError(message("service {key} needs a command", key=key))
         health = _table(item.get("health", {}), "health")
-        if set(health) - {"tcp", "http", "timeout", "json", "details"}:
+        if set(health) - {"tcp", "http", "timeout", "json", "details", "ready_file"}:
             raise ProjectError(message("service {key}: unknown health check", key=key))
+        if "ready_file" in health and (
+            driver != "process" or type(health["ready_file"]) is not bool
+        ):
+            raise ProjectError(
+                message("service {key}: ready_file requires a process and a boolean", key=key)
+            )
         port = health.get("tcp")
         if port is not None and (type(port) is not int or not 1 <= port <= 65535):
             raise ProjectError(message("service {key}: invalid TCP health port", key=key))
@@ -322,6 +328,7 @@ def parse_project(raw: dict[str, Any], platform: str) -> ProjectSpec:
                 "resources",
                 "structural",
                 "restart_on_change",
+                "restart_artifact",
             },
             f"builds.{service}",
         )
@@ -342,11 +349,39 @@ def parse_project(raw: dict[str, Any], platform: str) -> ProjectSpec:
                         task=task,
                     )
                 )
-        restart = item.get("restart_on_change", False)
+        artifact = item.get("restart_artifact", "")
+        restart = item.get("restart_on_change", "restart_artifact" in item)
         if type(restart) is not bool:
             raise ProjectError(
                 message("builds.{service}.restart_on_change must be boolean", service=service)
             )
+        if "restart_artifact" in item:
+            target = services[service]
+            if (
+                not isinstance(artifact, str)
+                or not artifact.strip()
+                or ":" in artifact
+                or "\0" in artifact
+                or artifact.endswith(("/", "\\"))
+                or not restart
+                or target.driver != "process"
+                or target.restart != "never"
+                or target.command.argv.count("{artifact}") != 1
+            ):
+                raise ProjectError(
+                    message(
+                        "invalid restart_artifact for {service}: use a relative file, process, restart=never and one {{artifact}} argument",
+                        service=service,
+                    )
+                )
+            artifact = relative_path(
+                artifact.replace("{exe}", ".exe" if platform == "windows" else "")
+            )
+            if artifact in {".", "{build_dir}"} or (
+                "{build_dir}" in artifact
+                and (not artifact.startswith("{build_dir}/") or artifact.count("{build_dir}") != 1)
+            ):
+                raise ProjectError(message("invalid restart artifact: {path}", path=artifact))
         builds.append(
             BuildSpec(
                 service,
@@ -371,8 +406,16 @@ def parse_project(raw: dict[str, Any], platform: str) -> ProjectSpec:
                     "structural patterns",
                 ),
                 restart_on_change=restart,
+                restart_artifact=artifact,
             )
         )
+    for target in services.values():
+        if "{artifact}" in target.command.argv and not any(
+            b.service == target.name and b.restart_artifact for b in builds
+        ):
+            raise ProjectError(
+                message("service {name} requires restart_artifact", name=target.name)
+            )
     branch = raw.get("rebuild_on_branch", True)
     if not isinstance(branch, bool):
         raise ProjectError(message("rebuild_on_branch must be boolean"))

@@ -144,6 +144,8 @@ def build_inputs(spec, binding, executor) -> dict[str, dict]:
         except FileNotFoundError as exc:
             raise ProjectError(message("project sources changed during build; retry")) from exc
         policy_data = asdict(policy)
+        if not policy.restart_artifact:
+            policy_data.pop("restart_artifact")
         # Preserve existing build baselines when no restart was requested.
         if not policy.restart_on_change:
             policy_data.pop("restart_on_change")

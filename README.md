@@ -2,7 +2,7 @@
 
 **简体中文** · [English](README.en.md)
 
-[![License MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE) [![Windows](https://img.shields.io/badge/Windows-11-blue)](docs/installation.md) [![WSL Ubuntu](https://img.shields.io/badge/WSL-Ubuntu-brightgreen)](docs/installation.md) [![Python 3.14](https://img.shields.io/badge/Python-3.14-blue)](docs/installation.md) [![Version 0.5.10](https://img.shields.io/badge/Version-0.5.10-blue)](CHANGELOG.md)
+[![License MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE) [![Windows](https://img.shields.io/badge/Windows-11-blue)](docs/installation.md) [![WSL Ubuntu](https://img.shields.io/badge/WSL-Ubuntu-brightgreen)](docs/installation.md) [![Python 3.14](https://img.shields.io/badge/Python-3.14-blue)](docs/installation.md) [![Version 0.5.11](https://img.shields.io/badge/Version-0.5.11-blue)](CHANGELOG.md)
 
 Windows / WSL 开发项目的热部署与热更新工具。
 
@@ -63,7 +63,9 @@ dev-tools start
 
 `init` 生成缺少的项目配置，保留已有文件；`register` 建立本机绑定；`start` 准备环境并启动服务与监控。
 
-源码变化按声明触发热重载或构建；依赖、锁文件和配置变化触发准备与服务恢复。部分变更需要短暂停服，具体行为由项目声明决定。
+源码变化按声明触发热重载或构建。原生应用可选用[安全热重启](docs/project-config.md#原生应用安全热重启)，编译失败时旧实例继续运行，成功后请求应用正常退出再切换。依赖、锁文件和配置变化可能需要先关闭应用。
+
+压测或集中修改期间，用 `dev-tools build my-app --pause` 暂停自动维护，完成后用 `dev-tools build my-app --resume` 处理最新改动。
 
 带项目名的 `start` / `stop` 省略 `-e` 时会查询 Windows 和 WSL 的注册，只在唯一匹配的环境执行。两端同名或无法确认唯一目标时，使用 `-e win` 或 `-e wsl` 指定环境。
 

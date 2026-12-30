@@ -145,6 +145,7 @@ class BuildSpec:
         "**/mvnw.cmd",
     )
     restart_on_change: bool = False
+    restart_artifact: str = ""
 
 
 @dataclass(frozen=True)
@@ -210,6 +211,19 @@ class ProjectBinding:
     state: Path
     run_user: str = ""
     cache_root: Path | None = None
+
+    @property
+    def project_id(self) -> str:
+        # The registry allocates this once, independently of the mutable alias.
+        return self.state.name
+
+    @property
+    def app_dir(self) -> Path:
+        return self.state / "app"
+
+    @property
+    def build_dir(self) -> Path:
+        return self.state / "build"
 
     def as_dict(self) -> dict[str, str]:
         return {

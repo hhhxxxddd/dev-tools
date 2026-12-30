@@ -6,7 +6,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from ...projects.models import ProjectBinding, ProjectSpec
+from ...i18n import message
+from ...projects.models import ProjectBinding, ProjectError, ProjectSpec
 from ...projects.registry import read_json
 
 
@@ -57,6 +58,23 @@ class Backend:
 
     def guard_worker(self) -> None:
         pass
+
+    def request_close(self, child: subprocess.Popen, artifact: Path) -> bool:
+        return False
+
+    def prepare_executable(self, path: Path) -> None:
+        pass
+
+    def ensure_project_dirs(self) -> None:
+        # Never give the application ownership of controller state or staged images.
+        for path in (self.binding.app_dir, self.binding.build_dir):
+            path.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if (
+                path.is_symlink()
+                or path.is_junction()
+                or path.resolve() != self.binding.state.resolve() / path.name
+            ):
+                raise ProjectError(message("unsafe project runtime directory: {path}", path=path))
 
     def terminate_child(self, child: subprocess.Popen) -> None:
         if child.poll() is None:

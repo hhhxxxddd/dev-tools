@@ -1,10 +1,12 @@
-"""Application readiness uses direct HTTP and an optional JSON subset contract."""
+"""Readiness checks for local process receipts and direct HTTP responses."""
 
 from __future__ import annotations
 
 import json
+import os
 import socket
 import ssl
+import stat
 import time
 import urllib.error
 import urllib.request
@@ -14,6 +16,43 @@ from .diagnostics import diagnostic
 
 MAX_READINESS_BYTES = 65536
 READINESS_TIMEOUT = 1
+
+
+def ready_path(binding, name):
+    return binding.app_dir / f"{name}.ready.json"
+
+
+def file_ready(binding, name, worker) -> bool:
+    # A stale file, a partial write or a previous launch of the same binary
+    # must not confirm this instance. Never follow links or read a device.
+    if not worker.get("instance") or not worker.get("generation"):
+        return False
+    path = ready_path(binding, name)
+    try:
+        before = path.lstat()
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or path.resolve() != binding.state.resolve() / "app" / path.name
+        ):
+            return False
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            if not os.path.samestat(before, os.fstat(stream.fileno())):
+                return False
+            data = stream.read(4097)
+        if len(data) > 4096:
+            return False
+        receipt = json.loads(data.decode("utf-8-sig"))
+        return isinstance(receipt, dict) and all(
+            receipt.get(key) == worker[key] for key in ("instance", "generation")
+        )
+    except OSError, ValueError, RecursionError:
+        return False
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):

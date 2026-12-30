@@ -64,6 +64,8 @@ unset DEV_TOOLS_TEST_SOURCE_ROOT
 
 Run `python tests/integration/rust_smoke.py` with an installed Cargo, rustc and linker. The test runs a TCP service in an isolated two-member workspace, edits the shared library and entry point, then checks response contents, process IDs, lockfile writeback and native build directories. WSL requires root and systemd.
 
+Add `--safe` to check compilation failure, a refused close and a subsequent switch. With `PYTHONPATH` set to the repository's `src` directory, run `python tests/integration/native_restart_smoke.py` to compile an independent C fixture with GCC and verify pause/resume, external build directories, readiness and rollback. You can pass a GCC-compatible compiler command after the script name. Both tests use isolated temporary registrations.
+
 Monitor regressions cover expiration, start-session isolation, pre-build Git revalidation, stop cancellation and snapshot handover. Access regressions cover accepting-but-silent HTTP, IPv4/IPv6, unprivileged queries for root-owned projects and skipped symlink/FIFO metadata.
 
 [MIT License](../LICENSE)
@@ -103,4 +105,4 @@ A `vX.Y.Z` tag reuses these checks and builds official assets from a clean match
 
 Ubuntu adapter tests do not establish real WSL coverage. Before releasing, run the existing isolated WSL lifecycle/dependency/toolchain scripts and Windows-to-WSL controller/transport scripts, with systemd and installed native runtimes. The controller package check installs twice into temporary native directories and verifies retained bindings, registrations and state. Never use active registrations or middleware data as test fixtures.
 
-The public CLI contract is documented [here](cli-contract.en.md). Candidate checks: `python -m dev_tools.release --output dist`, then `python -m dev_tools.package_smoke dist/dev-tools-0.5.10.zip`. Candidates may describe dirty sources; `--tag v0.5.10 --official` requires committed, clean, correctly tagged sources.
+The public CLI contract is documented [here](cli-contract.en.md). Candidate checks: `python -m dev_tools.release --output dist`, then `python -m dev_tools.package_smoke dist/dev-tools-0.5.11.zip`. Candidates may describe dirty sources; `--tag v0.5.11 --official` requires committed, clean, correctly tagged sources.

@@ -4,6 +4,12 @@
 
 This contract applies from 0.5.0. Commands, exit codes and JSON outputs are public interfaces. Python modules, worker entrypoints and local state files are not APIs for third-party callers.
 
+## Automatic builds and instance identity
+
+`build NAME --pause|--resume --json` keeps `action=build` and returns the boolean `build_paused`. The same field appears in `status` and project list entries. Successful resume allows monitoring to continue. Query `status` to check whether the latest changes are active.
+
+Running services with safe hot restart or readiness files expose opaque `instance` and `generation` strings. Relaunching creates a new instance ID while the same staged copy retains its generation. After successful fallback, `recovery.rollback.<service>` contains `failed_generation` and `restored_generation`. Check service `ready` and project `recovery` separately. The restored service can be available while the latest build still needs attention.
+
 ## Reason summaries and diagnostics
 
 Project statuses and list entries add `summary` (string or null) and `diagnostics` (up to 32 facts). Each diagnostic includes stable `code`, `stage`, `severity=error|warning|info`, optional `service` and allowlisted `evidence` such as `http_status/exit_code/check`. Full raw logs, response bodies, environment variables and unfiltered exception arguments are excluded. Optional clue messages contain bounded, redacted exception first sentences. Summaries use the caller's language; automation should use codes. Failed `start/prepare/restart/build` documents add these fields without changing exit codes or the existing `error` object.

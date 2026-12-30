@@ -243,6 +243,20 @@ dev-tools restart my-app --service web -e win
 
 `list --all` 并发查询两端，按 Windows、WSL 顺序展示。运行中的 WSL 项目可复用同一轮同步监控最近 6 秒内的声明指纹。监控缺失、记录过期或 Git 忙碌时重新计算。`status`、`check` 和执行前校验始终重新检查。
 
+### 暂停和恢复自动构建
+
+```shell
+dev-tools build demo --pause
+dev-tools status demo
+dev-tools build demo --resume
+```
+
+作用于当前环境中已启动的整个项目。跨端操作加 `-e win` 或 `-e wsl`。暂停请求等待当前操作结束，最多等锁 15 秒，失败时请重试。确认暂停后，当前实例继续运行，监控暂停同步、准备、自动构建和切换。已运行的服务自身的文件监听器仍可能响应编辑。
+
+暂停期间可显式执行 `dev-tools build demo --service desktop` 构建并切换一次，暂停状态保留。`--pause`、`--resume` 和 `--service` 互斥。恢复由监控异步处理最新状态，跳过已构建的内容。重复暂停或恢复不会触发额外构建。`stop` 清除暂停状态。`status --json` 中的 `build_paused` 表示当前状态。
+
+原生应用可单独启用[安全热重启与就绪确认](project-config.md#原生应用安全热重启)。编辑前可用独立的注册名绑定不同工作树，避免在压测中途切换实例。
+
 ### Rust / Cargo
 
 在含 `Cargo.toml` 和 `src/main.rs` 的常驻服务目录中运行。以下示例使用本机已有的 Cargo、rustc 和链接器。若根级 mise 或 Rust 工具链文件已声明版本，可在第一行省略 `--toolchain system`。WSL 的注册和进程控制需要 root 权限。

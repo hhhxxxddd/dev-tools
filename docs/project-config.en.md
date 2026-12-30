@@ -359,12 +359,78 @@ Source monitoring reads the platform's working directory: source directly on Win
 
 Idle synchronization backs off from 0.75 seconds to at most 3 seconds of waiting; native file monitoring backs off from 0.5 seconds to at most 1.5 seconds, returning to fast checks after changes. Scanning and build time are additional. The WSL sync worker publishes Git/dependency fingerprints in native state storage for the watch worker to reuse. Missing results, results older than 6 seconds, previous-start results and pre-maintenance results trigger fresh checks. Before native edits trigger a build or maintenance, Git/dependency state is checked directly again so cached observations cannot hide a just-started checkout. Dependency declarations and synchronization scopes still receive periodic full scans, covering additions, removals, upgrades and uncommitted files without relying on cross-filesystem notifications. File changes and directory creation/deletion keep polling fast; directory metadata alone does not. Include/exclude rules, native build directories and preparation behavior remain unchanged. The first edit after idling may take a few extra seconds.
 
-Source builds keep processes running. Resource/structural builds stop affected services and dependents, then restore them after building.
+By default, source builds keep processes running. Resource and structural builds stop affected services and dependents, then restore them after building.
 Branch builds synchronize source and run preparation tasks and structural builds using prepared runtimes.
 Run `dev-tools build [NAME]` for a full build, or add `--service SERVICE` to build one service.
 The monitor classifies source, resource and structural changes automatically. Full builds refresh project packages and run structural tasks; service builds stop and restore affected services and dependents.
 Service builds preserve the preparation fingerprint. After runtime versions change, modules are rediscovered or lock resolution is needed, run `start` or `prepare` first. Builds cannot mark uninstalled runtimes as prepared.
 Compose images are rebuilt only during full builds without a selected service.
+
+### Safe hot restart for native apps
+
+Any Windows EXE or Linux ELF program that runs from a separate copy can use this, regardless of language or build tool. This example uses an installed GCC to compile a single C source file. Implement the readiness receipt below or omit the entire `[services.desktop.health]` section for process-only startup checks. Generated project configurations keep their existing behavior.
+
+```toml
+schema = 1
+name = "demo"
+toolchain = "system"
+discovery = "manual"
+
+[tasks.compile]
+command = ["gcc", "src/main.c", "-o", "{build_dir}/demo{exe}"]
+role = "build"
+
+[services.desktop]
+command = ["{artifact}"]
+restart = "never"
+
+[services.desktop.health]
+ready_file = true
+timeout = 30
+
+[builds.desktop]
+watch = ["src"]
+extensions = [".c", ".h"]
+resources = []
+structural = []
+source_task = "compile"
+resource_task = "compile"
+structural_task = "compile"
+restart_artifact = "{build_dir}/demo{exe}"
+```
+
+#### Isolated directories and launch identity
+
+Register each worktree under a distinct name. For example, run `dev-tools register . --name demo-preview` in the preview tree, then `dev-tools start demo-preview`. Each native registration supplies these values. Tasks and services can use placeholders in argument arrays and `env` values. Shell scripts read the environment variables directly.
+
+| Placeholder | Environment variable | Purpose |
+|---|---|---|
+| `{project_id}` | `DEV_TOOLS_PROJECT_ID` | Native registration ID, stable across renames and distinct for separately registered worktrees |
+| `{state_dir}` | `DEV_TOOLS_STATE_DIR` | Private writable application directory separate from controller files |
+| `{build_dir}` | `DEV_TOOLS_BUILD_DIR` | Native build output and incremental cache directory outside the workspace |
+
+Use a workspace-relative `restart_artifact` or start it with `{build_dir}/`. Arbitrary absolute paths and directory escapes are rejected. For example, a Cargo task can set `env = { CARGO_TARGET_DIR = "{build_dir}" }` and use `{build_dir}/debug/demo{exe}` as its artifact.
+
+#### Confirm readiness and identify rollback
+
+With `health.ready_file = true` on a process service, write this JSON to the path in `DEV_TOOLS_READY_FILE` when the application is usable. Prefer atomic replacement and keep the file until exit. Substitute the values of the named environment variables.
+
+```json
+{"instance":"<DEV_TOOLS_INSTANCE_ID>","generation":"<DEV_TOOLS_GENERATION>"}
+```
+
+The receipt must be a regular UTF-8 file of at most 4 KiB. Each launch gets a fresh instance ID. Each staged binary gets a generation ID. Both must match, and any configured HTTP or TCP probes must also pass. For processes without staged binaries, the generation is the instance ID.
+
+In `dev-tools status demo --json`, inspect `services.desktop.ready`, `instance` and `generation`. On successful rollback, `recovery.rollback.desktop` records `failed_generation` and `restored_generation`. The restored binary has a new instance ID and its previous generation. The project still reports the failed attempt. If a timed-out replacement remains alive, inspect and close it manually.
+
+#### Switching rules
+
+- `restart_artifact` is relative to the native workspace root. `{exe}` expands to `.exe` on Windows and an empty string in WSL. This field implies `restart_on_change = true` and conflicts with `false`. Use `process`, `restart = "never"` and exactly one standalone `{artifact}` argument in the command array. A wrapper must run that path and wait for the application to exit.
+- Builds reuse the normal incremental cache. dev-tools alternates between two executable copies in native project state. Only the main binary is copied. Load resources and libraries from the working directory or other stable paths. Avoid overwriting data the running app reads. Compilation errors, missing output and edits during compilation leave the old process running.
+- Windows sends `WM_CLOSE` only to a single visible, enabled main window matching the staged image in the service job. WSL sends `SIGTERM` only to one matching process in the service session with a registered handler. The application owns save prompts, cancellation and state restoration.
+- If the target is ambiguous or does not exit cleanly within 15 seconds, the switch is deferred. dev-tools does not force the old app to exit or repeat the prompt for the same save. Edit again or retry with `dev-tools build demo --service desktop`. After closing the app manually, use `dev-tools start demo`. Inspect failures with `dev-tools status demo` and `dev-tools logs demo --task compile`.
+- After exit, dev-tools switches copies and restores active dependents. If startup checks fail and the replacement has exited, it tries the previous copy. Without a health probe, process startup alone cannot confirm UI readiness. In-memory state is lost unless the application persists it.
+- Save and close the app when dependency, lockfile or configuration changes require preparation affecting a protected service. Explicit `stop` and `restart` retain their usual shutdown behavior. Save your work first.
 
 ## Validate and modify
 

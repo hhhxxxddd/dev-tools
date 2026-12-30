@@ -10,11 +10,75 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+from pathlib import Path
 
 from ...i18n import message
 from ...projects.models import ProjectError
 
 _job = None
+
+
+def close_window(artifact: Path) -> bool:
+    """Post WM_CLOSE only to one unambiguous main window of this job's staged image."""
+    if not _job:
+        return False
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    handle, hwnd, word = wintypes.HANDLE, wintypes.HWND, wintypes.DWORD
+    callback = ctypes.WINFUNCTYPE(wintypes.BOOL, hwnd, wintypes.LPARAM)
+    user.EnumWindows.argtypes = [callback, wintypes.LPARAM]
+    user.GetWindowThreadProcessId.argtypes = [hwnd, ctypes.POINTER(word)]
+    user.IsWindowVisible.argtypes = [hwnd]
+    user.IsWindowEnabled.argtypes = [hwnd]
+    user.GetWindow.argtypes = [hwnd, wintypes.UINT]
+    user.GetWindow.restype = hwnd
+    user.PostMessageW.argtypes = [hwnd, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    kernel.OpenProcess.argtypes = [word, wintypes.BOOL, word]
+    kernel.OpenProcess.restype = handle
+    kernel.CloseHandle.argtypes = [handle]
+    kernel.IsProcessInJob.argtypes = [handle, handle, ctypes.POINTER(wintypes.BOOL)]
+    kernel.QueryFullProcessImageNameW.argtypes = [
+        handle,
+        word,
+        wintypes.LPWSTR,
+        ctypes.POINTER(word),
+    ]
+
+    def matches(window):
+        if not user.IsWindowVisible(window) or user.GetWindow(window, 4):  # GW_OWNER
+            return False
+        pid = word()
+        user.GetWindowThreadProcessId(window, ctypes.byref(pid))
+        process = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not process:
+            return False
+        try:
+            member = wintypes.BOOL()
+            if not kernel.IsProcessInJob(process, _job, ctypes.byref(member)) or not member:
+                return False
+            size = word(32768)
+            path = ctypes.create_unicode_buffer(size.value)
+            return (
+                kernel.QueryFullProcessImageNameW(process, 0, path, ctypes.byref(size))
+                and Path(path.value) == artifact
+            )
+        finally:
+            kernel.CloseHandle(process)
+
+    windows = []
+
+    @callback
+    def collect(window, _):
+        if matches(window):
+            windows.append(window)
+        return True
+
+    if not user.EnumWindows(collect, 0) or len(windows) != 1:
+        return False
+    window = windows[0]
+    return bool(
+        user.IsWindowEnabled(window) and matches(window) and user.PostMessageW(window, 0x0010, 0, 0)
+    )
 
 
 class _BasicLimits(ctypes.Structure):

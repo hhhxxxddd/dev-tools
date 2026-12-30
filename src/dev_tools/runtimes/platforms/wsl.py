@@ -32,6 +32,58 @@ class WslBackend(Backend):
     def child_options(self) -> dict:
         return {"start_new_session": True}
 
+    def prepare_executable(self, path: Path) -> None:
+        path.chmod(0o500)
+        if os.geteuid() == 0:
+            account = pwd.getpwnam(self.binding.run_user)
+            os.chown(path, account.pw_uid, account.pw_gid)
+
+    def ensure_project_dirs(self) -> None:
+        super().ensure_project_dirs()
+        if os.geteuid() == 0:
+            account = pwd.getpwnam(self.binding.run_user)
+            for path in (self.binding.app_dir, self.binding.build_dir):
+                os.chown(path, account.pw_uid, account.pw_gid, follow_symlinks=False)
+
+    def request_close(self, child: subprocess.Popen, artifact: Path) -> bool:
+        # runuser/mise may wrap the executable. Target only its session and a
+        # matching executable with an installed SIGTERM handler, never the group.
+        if child.poll() is not None:
+            return False
+        matches = []
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                if (
+                    os.getsid(int(entry.name)) == child.pid
+                    and (entry / "exe").readlink() == artifact
+                ):
+                    matches.append(entry)
+            except FileNotFoundError, ProcessLookupError, PermissionError:
+                continue
+        if (
+            len(matches) != 1
+            or not hasattr(os, "pidfd_open")
+            or not hasattr(signal, "pidfd_send_signal")
+        ):
+            return False
+        entry = matches[0]
+        pid = int(entry.name)
+        fd = os.pidfd_open(pid)
+        try:
+            if os.getsid(pid) != child.pid or (entry / "exe").readlink() != artifact:
+                return False
+            for line in (entry / "status").read_text().splitlines():
+                if line.startswith("SigCgt:") and int(line.split()[1], 16) & (
+                    1 << (signal.SIGTERM - 1)
+                ):
+                    signal.pidfd_send_signal(fd, signal.SIGTERM)
+                    return True
+            return False
+        finally:
+            os.close(fd)
+
     def terminate_child(self, child: subprocess.Popen) -> None:
         try:
             os.killpg(child.pid, signal.SIGTERM)

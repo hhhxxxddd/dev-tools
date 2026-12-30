@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · **English**
 
-[![License MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE) [![Windows](https://img.shields.io/badge/Windows-11-blue)](docs/installation.en.md) [![WSL Ubuntu](https://img.shields.io/badge/WSL-Ubuntu-brightgreen)](docs/installation.en.md) [![Python 3.14](https://img.shields.io/badge/Python-3.14-blue)](docs/installation.en.md) [![Version 0.5.10](https://img.shields.io/badge/Version-0.5.10-blue)](CHANGELOG.md)
+[![License MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE) [![Windows](https://img.shields.io/badge/Windows-11-blue)](docs/installation.en.md) [![WSL Ubuntu](https://img.shields.io/badge/WSL-Ubuntu-brightgreen)](docs/installation.en.md) [![Python 3.14](https://img.shields.io/badge/Python-3.14-blue)](docs/installation.en.md) [![Version 0.5.11](https://img.shields.io/badge/Version-0.5.11-blue)](CHANGELOG.md)
 
 Hot deployment and live updates for development projects on Windows and WSL.
 
@@ -63,7 +63,9 @@ dev-tools start
 
 `init` generates missing project configuration and preserves existing files. `register` creates a local binding. `start` prepares the environment and starts services and monitoring.
 
-Source changes trigger declared reloads or builds. Dependency, lockfile and configuration changes trigger preparation and service recovery. Some changes briefly stop services; project declarations determine the behavior.
+Source changes trigger declared reloads or builds. Native apps can opt into [safe hot restart](docs/project-config.en.md#safe-hot-restart-for-native-apps). Failed builds leave the old instance running. Successful builds request a graceful exit before switching. Dependency, lockfile or configuration changes may require closing the app first.
+
+During load tests or a batch of edits, use `dev-tools build my-app --pause` to pause automatic maintenance and `dev-tools build my-app --resume` to pick up the latest changes.
 
 With a project name and no `-e`, `start` and `stop` look up registrations on Windows and WSL and run on the unique match. Pass `-e win` or `-e wsl` when the name exists on both sides or a unique target cannot be confirmed.
 

@@ -16,7 +16,8 @@ from .diagnostic_evidence import failure_log, safe_message
 from .diagnostics import diagnostic, enrich, error_diagnostics, recovery_progress
 from .drivers import install_spring_artifact, run_compose, spring_classpath
 from .execution import Executor
-from .health import connection_failure, http_probe
+from .health import connection_failure, file_ready, http_probe
+from .hot_restart import RestartDeferred, artifact_path, close_for_restart, stage_artifacts
 from .lifecycle import (
     ServiceSelection,
     ServiceStartup,
@@ -187,6 +188,11 @@ class ProjectEngine:
             force=force,
         )
         stale = stale_builds(spec, build_inputs(spec, self.binding, self.executor), state)
+        for policy in spec.builds:
+            if policy.restart_artifact and policy.service not in stale:
+                path = artifact_path(self.binding, policy, state.get("artifact_slots", {}))
+                if not path or not path.is_file():
+                    stale += (policy.service,)
         if not stale:
             return plan
         selected = (
@@ -198,14 +204,36 @@ class ProjectEngine:
     def intent(self) -> dict:
         return read_json(self.binding.state / "intent.json")
 
-    def set_intent(self, *, running: bool, selected=None, expected=None) -> dict:
+    def set_intent(
+        self, *, running: bool, selected=None, expected=None, build_paused=False
+    ) -> dict:
         # stop publishes cancellation without waiting for the project operation lock.
         with operation_lock(self.binding.state / "intent", timeout=2):
             if expected is not None and self.intent() != expected:
                 raise ProjectError(message("project stopped during maintenance"))
             intent = {"running": running, "selected": selected, "token": uuid.uuid4().hex}
+            if running and (build_paused or (expected and expected.get("build_paused"))):
+                intent["build_paused"] = True
             write_json(self.binding.state / "intent.json", intent)
             return intent
+
+    def pause_builds(self, paused: bool) -> None:
+        """Acknowledge only between operations, never in the middle of a switch."""
+        self.backend.require_control()
+        with (
+            operation_lock(self.binding.state, timeout=15),
+            operation_lock(self.binding.state / "intent", timeout=2),
+        ):
+            intent = self.intent()
+            if not intent.get("running") or not self.backend.active("__watch"):
+                raise ProjectError(
+                    message("start the project before pausing or resuming automatic builds")
+                )
+            if bool(intent.get("build_paused")) != paused:
+                intent["build_paused"] = paused
+                if not paused:
+                    intent["resume_id"] = uuid.uuid4().hex
+                write_json(self.binding.state / "intent.json", intent)
 
     def _reconcile_intent(self, token):
         with operation_lock(self.binding.state / "intent", timeout=2):
@@ -233,6 +261,12 @@ class ProjectEngine:
         health, diagnostics = (
             _probe(service, self.executor) if phase == "running" else ("unknown", [])
         )
+        if phase == "running" and service.health.get("ready_file"):
+            if not file_ready(self.binding, name, worker):
+                health = "unhealthy"
+                diagnostics.append(diagnostic("service.not_ready", service=name, stage="health"))
+            elif health == "unknown":
+                health = "healthy"
         for value in diagnostics:
             value["service"] = name
         log_diagnostics = []
@@ -266,6 +300,7 @@ class ProjectEngine:
             "health": health,
             "ready": phase == "running" and health != "unhealthy",
             "pid": worker.get("pid"),
+            **{key: worker[key] for key in ("instance", "generation") if key in worker},
             "exit_code": worker.get("exit_code"),
             "error": worker.get("error", ""),
             "error_detail": worker.get("error_detail"),
@@ -346,6 +381,7 @@ class ProjectEngine:
                 "prepared": prepared,
                 "maintenance_error": state.get("maintenance_error"),
                 "desired_running": intent.get("running"),
+                "build_paused": bool(intent.get("build_paused")),
                 "expected_workers": sorted(expected) if intent.get("running") else [],
                 "recovery_progress": recovery_progress(recovery),
                 **(
@@ -414,6 +450,10 @@ class ProjectEngine:
             status = self.service_status(name)
             if status["ready"]:
                 return
+            if status["phase"] == "stopped" and self.spec.services[name].health.get("ready_file"):
+                raise ProjectError(
+                    message("service {name} exited before confirming readiness", name=name)
+                )
             if not required and status["phase"] == "stopped" and status.get("exit_code") == 0:
                 return
             if status["phase"] == "failed":
@@ -448,15 +488,26 @@ class ProjectEngine:
         intent_token=None,
         monitors: tuple[str, ...] | None = None,
         report_optional_errors: bool = True,
+        protect_running: frozenset[str] = frozenset(),
     ) -> None:
         from ..progress import stage
+
+        def rollback(names):
+            for name in protect_running.intersection(names):
+                if self.backend.active(name):
+                    # Health timeouts and failed dependents are not consent to
+                    # terminate a live application that may already have edits.
+                    raise ProjectError(
+                        message("close {name} before project preparation", name=name)
+                    )
+            self._stop(names)
 
         startup = ServiceStartup(
             self.spec,
             self.backend,
             ServiceSelection.resolve(self.spec, names),
             wait=self._wait,
-            stop=self._stop,
+            stop=rollback,
             check_intent=self._check_intent,
         )
         try:
@@ -571,12 +622,19 @@ class ProjectEngine:
         from .impact import maintenance_services
 
         self._validate_plan(plan)
+        self.backend.ensure_project_dirs()
         state = self.state()
         recovery = state.get("recovery") or {}
         affected = maintenance_services(plan, state) if preserve_watch and not structural else None
         active = tuple(dict.fromkeys([*self._active(), *recovery.get("restore_workers", [])]))
         if affected is not None:
             active = tuple(name for name in active if name in affected)
+        # A declaration change can remove the policy itself. Protect the running
+        # generation, even when the pending spec no longer mentions the service.
+        previous = (state.get("last_project") or {}).get("builds", {})
+        for name in active:
+            if previous.get(name, {}).get("restart_artifact") and self.backend.active(name):
+                raise ProjectError(message("close {name} before project preparation", name=name))
         completed = []
         revision = plan.revision
         self.save(
@@ -687,6 +745,7 @@ class ProjectEngine:
             recorded = self.state().get("built_inputs")
             built_inputs = dict(recorded) if isinstance(recorded, dict) else {}
             built_inputs.update({name: inputs_after[name] for name in completed_builds})
+            artifacts = stage_artifacts(self, completed_builds, state)
             declarations, installations = preparation_revisions(self.spec, self.binding, plan.tasks)
             self.save(
                 prepared_revision=revision,
@@ -695,6 +754,7 @@ class ProjectEngine:
                 task_revisions=installations,
                 runtime_versions=list(plan.runtime_versions),
                 built_inputs=built_inputs,
+                **artifacts,
                 discovery_baseline=plan.discovery_baseline,
                 maintenance_error=None,
             )
@@ -741,6 +801,8 @@ class ProjectEngine:
         self.backend.require_control()
         with operation_lock(self.binding.state):
             intent = self.intent()
+            if intent.get("build_paused"):
+                raise ProjectError(message("automatic builds are paused"))
             if intent and not intent.get("running"):
                 return
             try:
@@ -778,6 +840,7 @@ class ProjectEngine:
         if self._needs_preparation(plan):
             self._prepare_locked(plan, restore=False, intent_token=token)
         else:
+            self.backend.ensure_project_dirs()
             self._set_spec(plan.spec)
 
     def _assert_build_fresh(self):
@@ -900,6 +963,8 @@ class ProjectEngine:
         with operation_lock(self.binding.state, timeout=lock_timeout):
             from .config import load_project
 
+            if lock_timeout == 0 and self.intent().get("build_paused"):
+                raise ProjectError(message("automatic builds are paused"))
             if load_project(self.binding.source, self.binding.environment).raw != self.spec.raw:
                 raise ProjectError(message("project declaration changed; run dev-tools prepare"))
             plan = self.plan()
@@ -921,13 +986,26 @@ class ProjectEngine:
                 raise ProjectError(
                     message("build requires preparation; run dev-tools start or prepare")
                 )
-            recovery = self.state().get("recovery") or {}
+            previous = self.state()
+            recovery = previous.get("recovery") or {}
             if recovery and recovery.get("operation") != "build":
                 raise ProjectError(message("recovery is pending; run dev-tools prepare"))
+            # A manual build may already have consumed the watcher's edit.
+            if (
+                lock_timeout == 0
+                and service is not None
+                and not recovery
+                and service not in plan.stale_builds
+                and any(p.service == service and p.restart_artifact for p in self.spec.builds)
+            ):
+                return
+            intent = self.intent()
+            token = intent.get("token")
+            running = self._active()
             active = tuple(
                 dict.fromkeys(
                     [
-                        *[name for name in self._active() if not name.startswith("__")],
+                        *[name for name in running if not name.startswith("__")],
                         *recovery.get("restore_workers", []),
                     ]
                 )
@@ -942,6 +1020,25 @@ class ProjectEngine:
             else:
                 affected = set(active) if service is None else dependents(self.spec, (service,))
             stop = tuple(name for name in active if name in affected)
+            protected = {p.service for p in self.spec.builds if p.restart_artifact}
+            delayed = protected.intersection(stop)
+            pending = None
+            if (
+                service
+                and recovery.get("deferred_inputs")
+                and recovery.get("service")
+                and recovery["service"] != service
+                and recovery["service"] not in affected
+            ):
+                # An independent service can build without clearing this refusal.
+                pending, recovery = recovery, {}
+            if delayed and intent and not intent.get("running"):
+                raise ProjectError(message("project stopped during maintenance"))
+            last = previous.get("last_project") or self.spec.raw
+            if last != self.spec.raw and (
+                protected or any(b.get("restart_artifact") for b in last.get("builds", {}).values())
+            ):
+                raise ProjectError(message("project declaration changed; run dev-tools prepare"))
             record = {
                 "operation": "build",
                 "attempt": recovery.get("attempt", 0) + 1,
@@ -951,11 +1048,16 @@ class ProjectEngine:
                 "next_retry_at": None,
                 "service": service,
                 "kind": kind,
-                "restore_workers": list(stop),
+                **({"live_build": True} if delayed else {}),
+                "restore_workers": list(stop)
+                if not delayed
+                else list(recovery.get("restore_workers", [])),
             }
             self.save(recovery=record)
             try:
-                self._stop(stop)
+                self.backend.ensure_project_dirs()
+                if not delayed:
+                    self._stop(stop)
                 inputs_before = build_inputs(self.spec, self.binding, self.executor)
                 self.backend.sync(self.spec)
                 if kind == "branch":
@@ -989,19 +1091,55 @@ class ProjectEngine:
                     ):
                         run_compose(self.executor, item, "build")
                     spring_classpath(self.binding, self.backend, item, reload=True)
-                if plan.revision != fingerprint(self.binding):
-                    raise ProjectError(
-                        message("project declarations changed during build; run prepare")
-                    )
                 built = {
                     item.service
                     for item in self.spec.builds
                     if service is None or item.service == service
                 }
+                artifacts = stage_artifacts(self, built, previous)
                 inputs_after = build_inputs(self.spec, self.binding, self.executor)
+                if plan.revision != fingerprint(self.binding):
+                    raise ProjectError(
+                        message("project declarations changed during build; run prepare")
+                    )
                 if any(inputs_before[name] != inputs_after[name] for name in built):
                     raise ProjectError(message("project sources changed during build; retry"))
-                recorded = self.state().get("built_inputs")
+                if delayed:
+                    closed = []
+                    for name in reversed(self.spec.service_order()):
+                        if name not in delayed or name not in running:
+                            continue
+                        self._check_intent(token)
+                        if not self.backend.active(name):
+                            # A user closed the window while the build ran.
+                            stop = tuple(item for item in stop if item != name)
+                            continue
+                        try:
+                            close_for_restart(self, name, token)
+                        except ProjectError, OSError:
+                            # No slot has been committed yet. Reopen only the
+                            # instances we closed, unless stop cancelled the switch.
+                            self._check_intent(token)
+                            if closed:
+                                self._start(
+                                    tuple(reversed(closed)),
+                                    intent_token=token,
+                                    protect_running=frozenset(delayed),
+                                )
+                                record["restore_workers"] = list(
+                                    recovery.get("restore_workers", [])
+                                )
+                            raise
+                        closed.append(name)
+                        record["restore_workers"] = list(
+                            dict.fromkeys([*record["restore_workers"], name])
+                        )
+                        self.save(recovery=record)
+                    self._check_intent(token)
+                    record["restore_workers"] = list(stop)
+                    self.save(recovery=record)
+                    self._stop(tuple(name for name in stop if name not in protected))
+                recorded = previous.get("built_inputs")
                 built_inputs = dict(recorded) if isinstance(recorded, dict) else {}
                 for policy in self.spec.builds:
                     if policy.service in built and (
@@ -1013,32 +1151,62 @@ class ProjectEngine:
                         )
                     ):
                         built_inputs[policy.service] = inputs_after[policy.service]
+                updates = {"built_inputs": built_inputs, "recovery": pending, **artifacts}
                 if kind == "branch":
                     declarations, installations = preparation_revisions(
                         self.spec, self.binding, plan.tasks
                     )
-                    self.save(
+                    updates.update(
                         prepared_revision=plan.revision,
                         prepared_metadata=plan.metadata,
                         dependency_revisions=declarations,
                         task_revisions=installations,
                         runtime_versions=list(plan.runtime_versions),
-                        built_inputs=built_inputs,
-                        recovery=None,
                     )
-                else:
-                    self.save(recovery=None, built_inputs=built_inputs)
+                self.save(**updates)
                 intent = self.intent()
                 if not intent or intent.get("running"):
-                    self._start(stop, intent_token=intent.get("token"))
+                    try:
+                        self._start(
+                            stop,
+                            intent_token=intent.get("token"),
+                            protect_running=frozenset(delayed),
+                        )
+                    except ProjectError, OSError:
+                        if delayed:
+                            record["deferred_inputs"] = inputs_after
+                        if delayed and all(not self.backend.active(n) for n in delayed):
+                            self.save(
+                                artifact_slots=previous.get("artifact_slots", {}),
+                                artifact_generations=previous.get("artifact_generations", {}),
+                                built_inputs=previous.get("built_inputs", {}),
+                            )
+                            self._check_intent(token)
+                            self._start(
+                                stop, intent_token=token, protect_running=frozenset(delayed)
+                            )
+                            record["restore_workers"] = []
+                            record["rollback"] = {
+                                name: {
+                                    "failed_generation": artifacts["artifact_generations"][name],
+                                    "restored_generation": previous["artifact_generations"][name],
+                                }
+                                for name in delayed.intersection(built)
+                                if name in previous.get("artifact_generations", {})
+                            }
+                        raise
             except (ProjectError, OSError) as exc:
+                if isinstance(exc, RestartDeferred):
+                    record["deferred_inputs"] = inputs_after
                 self.save(
                     recovery={
                         **record,
                         "error": str(exc),
                         "error_detail": error_detail(exc),
                         "diagnostics": error_diagnostics(exc),
-                        "next_retry_at": time.time() + 30 if lock_timeout == 0 else None,
+                        "next_retry_at": time.time() + 30
+                        if lock_timeout == 0 and "deferred_inputs" not in record
+                        else None,
                     }
                 )
                 raise

@@ -4,6 +4,12 @@
 
 本约定从 0.5.0 起适用。公共接口是命令、退出码和 JSON 输出；Python 模块、worker 入口及本机状态文件不是供第三方调用的 API。
 
+## 自动构建和实例标识
+
+`build NAME --pause|--resume --json` 保留 `action=build`，返回布尔字段 `build_paused`。该字段也出现在 `status` 和项目列表的状态项中。恢复操作成功表示监控已获准继续，最新改动是否生效需查询 `status`。
+
+启用安全热重启或就绪文件时，运行中的服务项含不透明字符串 `instance` 和 `generation`。重新启动会更换实例标识，同一份运行副本保留代次。若新版本启动失败且已恢复旧版本，`recovery.rollback.<服务名>` 包含 `failed_generation` 和 `restored_generation`。应分别检查服务的 `ready` 和项目的 `recovery`。旧版本可能可用，同时最新构建仍待处理。
+
 ## 原因摘要与诊断
 
 项目状态和列表项新增 `summary`（字符串或 null）、`diagnostics`（最多 32 条事实）。诊断包含稳定 `code`、`stage`、`severity=error|warning|info`、可选 `service` 和白名单 `evidence`（如 `http_status/exit_code/check`）；不包含完整原始日志、响应正文、环境变量或未过滤的异常参数；异常线索的 message 为限长、脱敏后的异常首句。`summary` 按调用端语言生成，自动化应判断错误码。`start/prepare/restart/build` 的错误文档也增加这两个字段，不改变退出码或原有 `error` 字段。
