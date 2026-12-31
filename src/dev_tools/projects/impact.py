@@ -8,6 +8,7 @@ from .config import CONFIG_NAME, parse_project
 from .lifecycle import dependents
 from .maintenance import LOCKFILES
 from .planning import PreparationPlan, runtime_tools
+from .toolchain import root_runtime_versions
 
 PACKAGE_FILES = {
     "package.json",
@@ -25,6 +26,39 @@ PACKAGE_FILES = {
     "maven-wrapper.properties",
     *(name for group in LOCKFILES.values() for name in group),
 }
+
+
+def watch_only_change(previous: dict, declared: dict) -> bool:
+    """Only filters on existing policies are safe to swap in an active watcher."""
+
+    def fixed(raw):
+        filters = {"watch", "extensions", "resources", "structural"}
+        return {
+            **raw,
+            "builds": {
+                service: {k: v for k, v in policy.items() if k not in filters}
+                for service, policy in raw.get("builds", {}).items()
+            },
+        }
+
+    return bool(previous) and fixed(previous) == fixed(declared)
+
+
+def unchanged_dependencies(binding, state, metadata):
+    before = state.get("prepared_metadata") or {}
+    if CONFIG_NAME not in before or CONFIG_NAME not in metadata:
+        return False
+    if any(
+        before.get(k) != metadata.get(k)
+        for k in before.keys() | metadata.keys()
+        if k != CONFIG_NAME
+    ):
+        return False
+    # For simple root mise declarations fingerprint() records a marker rather
+    # than a hash, so compare the actual selections as well.
+    if "tools" in metadata.values():
+        return list(root_runtime_versions(binding.source)) == state.get("runtime_versions")
+    return True
 
 
 def maintenance_services(plan: PreparationPlan, state: dict) -> set[str] | None:

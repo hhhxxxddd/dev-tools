@@ -366,6 +366,16 @@ The monitor classifies source, resource and structural changes automatically. Fu
 Service builds preserve the preparation fingerprint. After runtime versions change, modules are rediscovered or lock resolution is needed, run `start` or `prepare` first. Builds cannot mark uninstalled runtimes as prepared.
 Compose images are rebuilt only during full builds without a selected service.
 
+### Reloading watch filters
+
+On Windows and WSL, the monitor reloads `dev-tools.toml` once edits settle. Change only `watch`, `extensions`, `resources` or `structural` on existing `[builds.<service>]` entries, or edit comments and formatting. No command, window close or service restart is needed. While paused, changes wait for `--resume`.
+
+For example, change `watch = ["src"]` to `watch = ["src", "assets"]` and add `".svg"` to `extensions`. Existing SVG files establish the new baseline. Subsequent edits trigger builds. Files outside the new scope are dropped. Pending edits in the retained scope survive the reload and saves in the same burst are combined. WSL synchronizes the workspace first, so new paths must still be included in project synchronization.
+
+The watch baseline is separate from the last successful build record. After a scope change, `check` may still list the service in `stale_builds`. To include existing files in the artifact immediately, run `dev-tools build demo --service desktop`. This explicit build can switch the running instance.
+
+An invalid declaration keeps the last valid rules until corrected. Inspect `dev-tools logs demo __watch` for details. Adding or removing build policies or changing tasks, services, runtimes, dependencies, synchronization or restart settings still uses project preparation. A filter change cannot bypass pending build or startup recovery.
+
 ### Safe hot restart for native apps
 
 Any Windows EXE or Linux ELF program that runs from a separate copy can use this, regardless of language or build tool. This example uses an installed GCC to compile a single C source file. Implement the readiness receipt below or omit the entire `[services.desktop.health]` section for process-only startup checks. Generated project configurations keep their existing behavior.

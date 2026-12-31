@@ -13,6 +13,7 @@ from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
 
 from ..i18n import message
+from .config import CONFIG_NAME
 from .models import ProjectError
 
 
@@ -89,6 +90,10 @@ def build_inputs(spec, binding, executor) -> dict[str, dict]:
 
     This inspects files only; it never runs project code or changes state.
     """
+    return _fingerprints(spec, binding)
+
+
+def _fingerprints(spec, binding, *, accepted_config=None):
     if not spec.builds:
         return {}
     from .monitoring import file_snapshot
@@ -103,6 +108,8 @@ def build_inputs(spec, binding, executor) -> dict[str, dict]:
         groups = {name: hashlib.sha256() for name in ("source", "resource", "structural")}
 
         def read_file(name, files=files):
+            if name == CONFIG_NAME and accepted_config:
+                return name, bytes.fromhex(accepted_config)
             # Names come only from file_snapshot's validated, non-link walk.
             # Resolving every ancestor again is prohibitively slow on DrvFS.
             path = binding.source / name
@@ -165,6 +172,21 @@ def stale_builds(spec, inputs: dict[str, dict], state: dict) -> tuple[str, ...]:
         policy.service
         for policy in spec.builds
         if recorded.get(policy.service) != inputs[policy.service]
+    )
+
+
+def stale_watches(engine, state: dict) -> tuple[str, ...]:
+    """A newly observed file is not proof that a build consumed its contents."""
+    # The declaration has its own revision check. A replacement monitor must
+    # compare other inputs against the last accepted declaration even when a
+    # broad *.toml watch includes dev-tools.toml itself.
+    config = (state.get("prepared_metadata") or {}).get(CONFIG_NAME)
+    inputs = _fingerprints(engine.spec, engine.binding, accepted_config=config)
+    observed = state.get("watch_inputs") or {}
+    return tuple(
+        name
+        for name in stale_builds(engine.spec, inputs, state)
+        if observed.get(name) != inputs[name]
     )
 
 

@@ -63,7 +63,7 @@ dev-tools start
 
 `init` generates missing project configuration and preserves existing files. `register` creates a local binding. `start` prepares the environment and starts services and monitoring.
 
-Source changes trigger declared reloads or builds. Native apps can opt into [safe hot restart](docs/project-config.en.md#safe-hot-restart-for-native-apps). Failed builds leave the old instance running. Successful builds request a graceful exit before switching. Dependency, lockfile or configuration changes may require closing the app first.
+Source changes trigger declared reloads or builds. Save changes to an existing build’s [watch filters](docs/project-config.en.md#reloading-watch-filters) to apply them without closing the app or rebuilding. Native apps can opt into [safe hot restart](docs/project-config.en.md#safe-hot-restart-for-native-apps). Failed builds leave the old instance running. Successful builds request a graceful exit before switching. Dependency, lockfile or launch configuration changes may require closing the app first.
 
 During load tests or a batch of edits, use `dev-tools build my-app --pause` to pause automatic maintenance and `dev-tools build my-app --resume` to pick up the latest changes.
 

@@ -754,6 +754,7 @@ class ProjectEngine:
                 task_revisions=installations,
                 runtime_versions=list(plan.runtime_versions),
                 built_inputs=built_inputs,
+                watch_inputs={},
                 **artifacts,
                 discovery_baseline=plan.discovery_baseline,
                 maintenance_error=None,
@@ -1141,9 +1142,19 @@ class ProjectEngine:
                     self._stop(tuple(name for name in stop if name not in protected))
                 recorded = previous.get("built_inputs")
                 built_inputs = dict(recorded) if isinstance(recorded, dict) else {}
+                watch_inputs = dict(previous.get("watch_inputs") or {})
                 for policy in self.spec.builds:
-                    if policy.service in built and (
+                    if policy.service not in built:
+                        continue
+                    baseline = watch_inputs.pop(policy.service, None)
+                    recorded_policy = (built_inputs.get(policy.service) or {}).get("policy")
+                    if (
                         kind in {"branch", "structural"}
+                        or (
+                            recorded_policy
+                            and recorded_policy != inputs_after[policy.service]["policy"]
+                            and getattr(policy, f"{kind}_task") == policy.structural_task
+                        )
                         or partial_build_covers(
                             built_inputs.get(policy.service),
                             inputs_after[policy.service],
@@ -1151,7 +1162,16 @@ class ProjectEngine:
                         )
                     ):
                         built_inputs[policy.service] = inputs_after[policy.service]
-                updates = {"built_inputs": built_inputs, "recovery": pending, **artifacts}
+                    elif baseline and partial_build_covers(
+                        baseline, inputs_after[policy.service], kind
+                    ):
+                        watch_inputs[policy.service] = inputs_after[policy.service]
+                updates = {
+                    "built_inputs": built_inputs,
+                    "watch_inputs": watch_inputs,
+                    "recovery": pending,
+                    **artifacts,
+                }
                 if kind == "branch":
                     declarations, installations = preparation_revisions(
                         self.spec, self.binding, plan.tasks
@@ -1180,6 +1200,7 @@ class ProjectEngine:
                                 artifact_slots=previous.get("artifact_slots", {}),
                                 artifact_generations=previous.get("artifact_generations", {}),
                                 built_inputs=previous.get("built_inputs", {}),
+                                watch_inputs=previous.get("watch_inputs", {}),
                             )
                             self._check_intent(token)
                             self._start(

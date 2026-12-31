@@ -138,6 +138,27 @@ shutil.copy("bad.bin" if Path("version.txt").read_text() == "bad" else "good.bin
             invoke("start")
             first = invoke("status")["services"]["app"]
             assert first["ready"]
+            # Expand the scope while paused. Existing files and the first
+            # native sync must not replace the running application.
+            assert invoke("build", "--pause")["build_paused"]
+            asset = source / "icon.svg"
+            asset.write_text("initial")
+            raw["builds"]["app"].update(
+                watch=["version.txt", "icon.svg"], extensions=[".txt", ".svg"]
+            )
+            (source / "dev-tools.toml").write_text(render_toml(raw), encoding="utf-8")
+            wait_for(lambda s: s["build_paused"] and not s["prepared"])
+            assert not invoke("build", "--resume")["build_paused"]
+            adopted = wait_for(lambda s: s["ready"] and s["prepared"])
+            assert not adopted["maintenance_error"]
+            for key in ("pid", "instance", "generation"):
+                assert adopted["services"]["app"][key] == first[key]
+            asset.write_text("edited asset")
+            switched = wait_for(
+                lambda s: s["ready"] and s["services"]["app"]["generation"] != first["generation"]
+            )
+            first = switched["services"]["app"]
+            print(platform, "watch filters reloaded in place; new asset edit switched the app")
             assert invoke("build", "--pause")["build_paused"]
             for version in ("edit1", "edit2", "bad"):
                 selection.write_text(version)

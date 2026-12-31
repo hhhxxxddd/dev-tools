@@ -11,7 +11,7 @@ from threading import Event
 
 from ..i18n import t
 from ..inspection import IGNORED_DIRECTORIES
-from .config import load_project
+from .config import load_project, parse_project
 from .models import BuildSpec, ProjectError, within
 from .planning import fingerprint
 from .registry import read_json, write_json
@@ -97,15 +97,23 @@ def _resume_snapshots(engine, current: dict) -> dict:
     return current
 
 
+def matches_filter(key: str, suffix: str, policy: BuildSpec) -> bool:
+    return suffix in policy.extensions or any(
+        fnmatch.fnmatch(key, pattern) for pattern in policy.structural
+    )
+
+
+def skipped_directory(name: str) -> bool:
+    return name in IGNORED_DIRECTORIES or name.startswith(".cache")
+
+
 def file_snapshot(root: Path, policy: BuildSpec) -> dict[str, tuple[int, int]]:
     root = root.resolve()
     result = {}
 
     def record(path: Path, entry: os.DirEntry[str] | None = None) -> None:
         key = path.relative_to(root).as_posix()
-        if path.suffix not in policy.extensions and not any(
-            fnmatch.fnmatch(key, pattern) for pattern in policy.structural
-        ):
+        if not matches_filter(key, path.suffix, policy):
             return
         try:
             metadata = (entry or path).stat(follow_symlinks=False)
@@ -128,10 +136,8 @@ def file_snapshot(root: Path, policy: BuildSpec) -> dict[str, tuple[int, int]]:
                         if entry.is_symlink():
                             continue
                         if entry.is_dir(follow_symlinks=False):
-                            if (
-                                entry.name not in IGNORED_DIRECTORIES
-                                and not entry.name.startswith(".cache")
-                                and not os.path.isjunction(entry.path)
+                            if not skipped_directory(entry.name) and not os.path.isjunction(
+                                entry.path
                             ):
                                 pending.append(Path(entry.path))
                         else:
@@ -277,9 +283,18 @@ def sync_loop(engine, stop: Event, ready=lambda: None) -> None:
 
 
 def watch_loop(engine, stop: Event, ready=lambda: None) -> None:
-    from .build_freshness import build_inputs, stale_builds
+    from .build_freshness import build_inputs, stale_builds, stale_watches
+    from .impact import watch_only_change
+    from .watch_reload import WatchUpdate
 
     watch_root = engine.binding.workspace
+    # A replacement worker loads today's file, but the running instance and
+    # handover still refer to the last accepted filters.
+    previous = engine.state().get("last_project")
+    if previous != engine.spec.raw and watch_only_change(previous, engine.spec.raw):
+        engine._set_spec(parse_project(previous, engine.binding.environment))
+    update = None
+    inspected_revision = None
     initial_files = {
         policy.service: file_snapshot(watch_root, policy) for policy in engine.spec.builds
     }
@@ -296,11 +311,7 @@ def watch_loop(engine, stop: Event, ready=lambda: None) -> None:
         # A valid handover already carries the pre-replacement baseline and lets
         # the ordinary watcher classify changes without an unnecessary restart.
         check_initial_build = snapshots == initial_files and bool(
-            stale_builds(
-                engine.spec,
-                build_inputs(engine.spec, engine.binding, engine.executor),
-                engine.state(),
-            )
+            stale_watches(engine, engine.state())
         )
     except ValueError, OSError:
         check_initial_build = bool(engine.spec.builds)
@@ -334,6 +345,23 @@ def watch_loop(engine, stop: Event, ready=lambda: None) -> None:
             poll.update(True)
             settled_since = time.monotonic()
             continue
+        state = engine.state()
+        changed_declaration = current_revision != state.get("prepared_revision")
+        if not changed_declaration or state.get("recovery"):
+            update = None
+            inspected_revision = None
+        elif inspected_revision != current_revision:
+            try:
+                update = WatchUpdate.observe(engine, state, current_revision, update)
+                inspected_revision = current_revision
+            except (ValueError, OSError) as exc:
+                # Incomplete saves never replace the last working rules.
+                if current_revision != observed_revision or time.monotonic() >= retry_after:
+                    print(t("自动维护待处理：{error}", error=str(exc)), flush=True)
+                    retry_after = time.monotonic() + 30
+                observed_revision = current_revision
+                inspected_revision = None
+                continue
         if (
             current_git != observed_git
             or current_files != observed_files
@@ -346,7 +374,6 @@ def watch_loop(engine, stop: Event, ready=lambda: None) -> None:
             retry_after = 0.0
             deferred_at = None
             continue
-        state = engine.state()
         if resumed and time.monotonic() - settled_since < 1.5:
             continue
         if resumed:
@@ -354,11 +381,7 @@ def watch_loop(engine, stop: Event, ready=lambda: None) -> None:
             # covered by them, keeping the original baseline for pending edits.
             if current_revision == state.get("prepared_revision"):
                 try:
-                    stale = stale_builds(
-                        engine.spec,
-                        build_inputs(engine.spec, engine.binding, engine.executor),
-                        state,
-                    )
+                    stale = stale_watches(engine, state)
                 except ValueError, OSError:
                     stale = current_files.keys()
                 snapshots = {
@@ -407,9 +430,7 @@ def watch_loop(engine, stop: Event, ready=lambda: None) -> None:
         initial_stale = ()
         if check_initial_build:
             try:
-                initial_stale = stale_builds(
-                    engine.spec, build_inputs(engine.spec, engine.binding, engine.executor), state
-                )
+                initial_stale = stale_watches(engine, state)
                 if not initial_stale:
                     check_initial_build = False
             except (ValueError, OSError) as exc:
@@ -438,6 +459,15 @@ def watch_loop(engine, stop: Event, ready=lambda: None) -> None:
                     observed_git, observed_revision = fresh_git, fresh_revision
                     fresh_after = settled_since = time.monotonic()
                     poll.update(True)
+                    continue
+            if update is not None and not branch_changed:
+                adopted = update.apply(engine, intent, snapshots, initial_stale)
+                if adopted is not None:
+                    snapshots, observed_files = adopted
+                    fresh_after = settled_since = time.monotonic()
+                    update = None
+                    inspected_revision = None
+                    retry_after = 0.0
                     continue
             if (
                 current_revision != state.get("prepared_revision")
