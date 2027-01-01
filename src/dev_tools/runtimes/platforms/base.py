@@ -59,6 +59,10 @@ class Backend:
     def guard_worker(self) -> None:
         pass
 
+    def port_conflicts(self, spec: ProjectSpec, names) -> dict[str, tuple[int, int]]:
+        """Map services to (port, listener PID) where native listener data is available."""
+        return {}
+
     def request_close(self, child: subprocess.Popen, artifact: Path) -> bool:
         return False
 

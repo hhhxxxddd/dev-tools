@@ -243,6 +243,12 @@ dev-tools restart my-app --service web -e win
 
 `list --all` 并发查询两端，按 Windows、WSL 顺序展示。运行中的 WSL 项目可复用同一轮同步监控最近 6 秒内的声明指纹。监控缺失、记录过期或 Git 忙碌时重新计算。`status`、`check` 和执行前校验始终重新检查。
 
+### Windows 服务残留与恢复
+
+如果 `status` 显示服务已停止，但声明的本机端口仍在监听，先用 `dev-tools ports show 3000 -e win` 核对占用进程。确认归属并通过原启动入口关闭冲突实例后，执行 `dev-tools start my-app -e win`。如果只有 `__watch` 退出，且无需重新准备，`start` 会补启动监控，保留仍受管的服务。
+
+Windows 在启动及准备相关依赖前检查进程服务的 `health.tcp` 或本机回环 HTTP 地址中的显式端口。发现冲突会报告端口和 PID，避免先执行 `npm ci` 等任务。未声明端口的文件占用无法通过此检查发现。工作进程退出或启动脚本结束后重试时，dev-tools 仅回收该工作进程专属 Windows Job 中的后代，不会凭端口或父进程号接管、终止其他进程。
+
 ### 暂停和恢复自动构建
 
 ```shell

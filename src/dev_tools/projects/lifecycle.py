@@ -16,6 +16,19 @@ if TYPE_CHECKING:
     from ..runtimes.platforms.base import Backend
 
 
+def require_free_ports(backend: Backend, spec: ProjectSpec, names) -> None:
+    """A listener is evidence of a conflict, never proof of process ownership."""
+    for name, (port, pid) in backend.port_conflicts(spec, names).items():
+        raise ProjectError(
+            message(
+                "service {name}: port {tcp} is in use by PID {pid}; verify the owner before retrying",
+                name=name,
+                tcp=port,
+                pid=pid,
+            )
+        )
+
+
 @dataclass(frozen=True)
 class ServiceSelection:
     names: tuple[str, ...]

@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from ...i18n import language, message
 from ...projects.models import ProjectError, ProjectSpec
-from ...projects.process_errors import process_error, run_process
+from ...projects.process_errors import run_process
 from ...projects.registry import read_json, write_json
 from .base import Backend, PlatformRequirements
 
@@ -33,6 +36,33 @@ class WindowsBackend(Backend):
         from .windows_job import guard_worker
 
         guard_worker()
+
+    def port_conflicts(self, spec, names):
+        from ...projects.access import LOOPBACK
+        from ...toolbox.platforms.windows_sockets import socket_table
+
+        ports = {}
+        for name in names:
+            service = spec.services[name]
+            if service.driver != "process":
+                continue
+            if port := service.health.get("tcp"):
+                ports.setdefault(port, []).append(name)
+            if service.health.get("http"):
+                url = urlsplit(service.health["http"])
+                if url.hostname in LOOPBACK and url.port and url.port != service.health.get("tcp"):
+                    ports.setdefault(url.port, []).append(name)
+        if not ports:
+            return {}
+        api = ctypes.WinDLL("iphlpapi", use_last_error=True)
+        conflicts = {}
+        for family in (socket.AF_INET, socket.AF_INET6):
+            for row in socket_table(api, "tcp", family, None):
+                if row["address"] not in LOOPBACK and row["address"] not in {"0.0.0.0", "::"}:
+                    continue
+                for name in ports.get(row["port"], ()):
+                    conflicts.setdefault(name, (row["port"], row["pid"]))
+        return conflicts
 
     def request_close(self, child: subprocess.Popen, artifact: Path) -> bool:
         from .windows_job import close_window
@@ -125,17 +155,10 @@ class WindowsBackend(Backend):
         return ["pwsh", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
 
     def terminate_child(self, child: subprocess.Popen) -> None:
-        if child.poll() is None:
-            run_process(
-                ["taskkill", "/PID", str(child.pid), "/T", "/F"],
-                capture_output=True,
-                check=False,
-                timeout=10,
-            )
-            try:
-                child.wait(timeout=10)
-            except subprocess.SubprocessError as exc:
-                raise process_error(exc, getattr(child, "args", None)) from None
+        from .windows_job import drain_worker_job
+
+        super().terminate_child(child)
+        drain_worker_job()
 
     def start(self, worker: str) -> None:
         if self.active(worker):

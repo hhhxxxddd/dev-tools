@@ -243,6 +243,12 @@ Automatic maintenance uses service declarations, `prepare` task references, work
 
 `list --all` queries both environments concurrently and displays Windows first. For active WSL projects, the list can reuse a declaration fingerprint from the same sync session for up to 6 seconds. A missing monitor, expired record or busy Git operation triggers recomputation. `status`, `check` and pre-execution validation always check fresh inputs.
 
+### Recovering Windows services
+
+If `status` shows a stopped service but its declared local port is still listening, inspect the owner with `dev-tools ports show 3000 -e win`. Confirm which application owns it, close the conflicting instance through its original launcher, then run `dev-tools start my-app -e win`. If only `__watch` exited and preparation is current, `start` restores monitoring and keeps the managed services running.
+
+Before startup and related dependency preparation, Windows checks process services for `health.tcp` or an explicit port in a loopback HTTP health URL. Conflicts report the port and PID before tasks such as `npm ci` run. This check cannot detect file locks without a declared listening port. When a worker exits or retries after its launcher exits, dev-tools cleans up only descendants in that worker’s private Windows Job. It never adopts or terminates another process based on a port or parent PID.
+
 ### Pause and resume automatic builds
 
 ```shell

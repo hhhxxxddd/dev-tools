@@ -61,6 +61,38 @@ def unchanged_dependencies(binding, state, metadata):
     return True
 
 
+def _task_owners(spec, task):
+    directory = PurePosixPath(spec.tasks[task].workdir)
+    owners = set()
+    for name, service in spec.services.items():
+        workdir = PurePosixPath(service.workdir)
+        if (
+            task in spec.task_order(service.prepare)
+            or workdir.is_relative_to(directory)
+            or directory.is_relative_to(workdir)
+        ):
+            owners.add(name)
+    return owners
+
+
+def preparation_services(plan: PreparationPlan, *, structural=False, affected=None):
+    """Check services sharing a pending task, including optional consumers."""
+    spec = plan.spec
+    pending = set(plan.tasks if structural else plan.pending_tasks)
+    pending.update(task.name.removeprefix("resolve-") for task in plan.resolution_tasks)
+    owners = set()
+    for task in pending:
+        services = _task_owners(spec, task)
+        if not services:
+            # An unclaimed task can affect the entire workspace.
+            owners.update(spec.services)
+            break
+        owners.update(services)
+    if affected is not None:
+        owners.intersection_update(affected)
+    return tuple(name for name in spec.services if name in owners)
+
+
 def maintenance_services(plan: PreparationPlan, state: dict) -> set[str] | None:
     """None means full preparation. Never narrow when a changed input is unaccounted for."""
     spec = plan.spec
@@ -123,17 +155,7 @@ def maintenance_services(plan: PreparationPlan, state: dict) -> set[str] | None:
         if unclaimed:
             return None
     for task in pending:
-        directory = PurePosixPath(spec.tasks[task].workdir)
-        owners = set()
-        for name, service in spec.services.items():
-            prepares = spec.task_order(service.prepare)
-            workdir = PurePosixPath(service.workdir)
-            if (
-                task in prepares
-                or workdir.is_relative_to(directory)
-                or directory.is_relative_to(workdir)
-            ):
-                owners.add(name)
+        owners = _task_owners(spec, task)
         if not owners:
             return None
         changed.update(owners)

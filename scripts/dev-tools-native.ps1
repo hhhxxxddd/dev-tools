@@ -8,10 +8,15 @@ $ErrorActionPreference = 'Stop'
 function Get-OwnedProcess($Identity) {
     try {
         $candidate = Get-Process -Id ([int]$Identity.pid) -ErrorAction Stop
+        # Retain the process handle across the creation-time check and Kill().
+        if ($Action -eq 'stop') { $null = $candidate.SafeHandle }
         if (-not $candidate.HasExited -and $candidate.StartTime.ToUniversalTime().Ticks -eq [long]$Identity.start_ticks) {
             return $candidate
         }
-    } catch { }
+    } catch {
+        if ($_.FullyQualifiedErrorId -notlike 'NoProcessFoundForGivenId*' -and
+            (Get-Process -Id ([int]$Identity.pid) -ErrorAction SilentlyContinue)) { throw }
+    }
     return $null
 }
 if ($Action -eq 'query' -and (Test-Path -LiteralPath $RequestPath -PathType Container)) {
@@ -41,12 +46,16 @@ if ($Action -eq 'launch') {
 }
 $process = Get-OwnedProcess $request
 if ($Action -eq 'stop' -and $process) {
-    for ($attempt = 0; $attempt -lt 3 -and $process; $attempt++) {
-        $terminationOutput = & taskkill.exe /PID $process.Id /T /F 2>&1
-        # taskkill can report a disappearing descendant even after stopping the worker.
-        $process = Get-OwnedProcess $request
-        if ($process) { Start-Sleep -Milliseconds 100 }
+    # Closing the worker's private Job handle tears down its members. A PID
+    # ancestry walk could include unrelated processes after PID reuse.
+    try {
+        $process.Kill()
+        if (-not $process.WaitForExit(5000)) { throw 'WaitForExit' }
+    } catch {
+        if (-not $process.HasExited) {
+            throw (Get-DevToolsMessage 'Could not stop native process {pid}: {detail}' $Language @{pid = $process.Id; detail = $_.Exception.Message})
+        }
     }
-    if ($process) { throw (Get-DevToolsMessage 'Could not stop native process {pid}: {detail}' $Language @{pid = $process.Id; detail = $terminationOutput}) }
+    $process = $null
 }
 @{ active = ($null -ne $process) } | ConvertTo-Json -Compress

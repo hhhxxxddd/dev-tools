@@ -1,4 +1,6 @@
 {
+  "Windows worker descendants did not exit; retry cancelled": "Windows worker descendants did not exit; retry cancelled",
+  "service {name}: port {tcp} is in use by PID {pid}; verify the owner before retrying": "service {name}: port {tcp} is in use by PID {pid}; verify the owner before retrying",
   "unsafe project runtime directory: {path}": "unsafe project runtime directory: {path}",
   "service {key}: ready_file requires a process and a boolean": "service {key}: ready_file requires a process and a boolean",
   "service {name} exited before confirming readiness": "service {name} exited before confirming readiness",

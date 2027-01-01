@@ -13,6 +13,7 @@ from ..i18n import error_detail, message
 from .drivers import compose_command, spring_classpath
 from .health import ready_path
 from .hot_restart import handle_request, launch_command, request_path
+from .lifecycle import require_free_ports
 from .logfiles import failure_codes, rotate_log
 from .models import ProjectError
 from .monitoring import sync_loop, watch_loop
@@ -68,6 +69,8 @@ def run_worker(engine, name: str) -> int:
         while not stop.is_set():
             child = None
             try:
+                # A different listener may have appeared during retry backoff.
+                require_free_ports(engine.backend, engine.spec, (name,))
                 command, artifact = launch_command(engine, service)
                 if service.driver == "compose":
                     command = compose_command(

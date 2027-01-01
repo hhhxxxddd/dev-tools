@@ -115,6 +115,40 @@ class EngineContractTests(unittest.TestCase):
             self.addCleanup(temporary.cleanup)
             yield self.fixture(Path(temporary.name), environment)
 
+    def test_branch_rechecks_listeners_after_sync_before_install(self):
+        for engine in self.both():
+            backend = engine.backend
+
+            def conflicts(spec, names, backend=backend):
+                if "sync" in backend.events and "api" in names:
+                    return {"api": (8080, 1234)}
+                return {}
+
+            with (
+                patch.object(backend, "port_conflicts", side_effect=conflicts),
+                self.assertRaisesRegex(ProjectError, "1234"),
+            ):
+                engine.rebuild(kind="branch")
+            self.assertEqual(backend.events, ["sync"])
+
+    def test_preparation_port_checks_follow_shared_task_ownership(self):
+        from dataclasses import replace
+
+        from dev_tools.projects.impact import preparation_services
+
+        for engine in self.both():
+            plan = engine.plan()
+            spec = plan.spec
+            spec.tasks["install"] = replace(spec.tasks["install"], workdir="ui")
+            spec.services["web"] = replace(
+                spec.services["web"], workdir="ui/client", required=False
+            )
+            spec.services["api"] = replace(spec.services["api"], workdir="server")
+            plan = replace(plan, pending_tasks=("install",))
+            self.assertEqual(preparation_services(plan), ("web",))
+            self.assertEqual(preparation_services(plan, affected={"api"}), ())
+            self.assertEqual(preparation_services(replace(plan, pending_tasks=())), ())
+
     def test_prepare_start_stop_and_status_have_one_contract(self):
         for engine in self.both():
             engine.prepare()

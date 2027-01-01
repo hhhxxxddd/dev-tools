@@ -44,11 +44,15 @@ subprocess.Popen([sys.executable,"-c",sys.argv[1],*sys.argv[2:]], stdin=subproce
 from dev_tools.runtimes.platforms.windows import WindowsBackend
 backend = WindowsBackend(None)
 backend.guard_worker()
-subprocess.run([sys.executable,"-c",sys.argv[1],*sys.argv[2:]], check=True, **backend.child_options())
-sys.stdin.readline()
+wrapper = subprocess.Popen([sys.executable,"-c",sys.argv[1],*sys.argv[2:]], **backend.child_options())
+assert wrapper.wait(timeout=10) == 0
+if sys.stdin.readline().strip() == "retry":
+    backend.terminate_child(wrapper)
+    print("drained", flush=True)
+    sys.stdin.readline()
 """
-        for forced in (False, True):
-            with self.subTest(forced=forced), tempfile.TemporaryDirectory() as temporary:
+        for mode in ("exit", "forced", "retry"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 marker, lock = root / "ready.json", root / "data.lock"
                 environment = {
@@ -93,12 +97,13 @@ sys.stdin.readline()
                         pass
                     with lock.open("r+b") as stream, self.assertRaises(OSError):
                         msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-                    if forced:
+                    if mode == "forced":
                         worker.terminate()
                     else:
-                        worker.stdin.write(b"exit\n")
+                        worker.stdin.write(mode.encode() + b"\n")
                         worker.stdin.flush()
-                    worker.communicate(timeout=10)
+                    if mode != "retry":
+                        worker.communicate(timeout=10)
                     deadline = time.monotonic() + 5
                     while time.monotonic() < deadline:
                         with socket.socket() as probe:
@@ -111,6 +116,11 @@ sys.stdin.readline()
                     with lock.open("r+b") as stream:
                         msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
                         msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                    if mode == "retry":
+                        self.assertIsNone(worker.poll())
+                        output, error = worker.communicate(input=b"exit\n", timeout=10)
+                        self.assertEqual(worker.returncode, 0, error)
+                        self.assertEqual(output.strip(), b"drained")
                 finally:
                     if worker.poll() is None:
                         worker.kill()

@@ -18,10 +18,12 @@ from .drivers import install_spring_artifact, run_compose, spring_classpath
 from .execution import Executor
 from .health import connection_failure, file_ready, http_probe
 from .hot_restart import RestartDeferred, artifact_path, close_for_restart, stage_artifacts
+from .impact import maintenance_services, preparation_services
 from .lifecycle import (
     ServiceSelection,
     ServiceStartup,
     dependents,
+    require_free_ports,
     restoration_plan,
     selected_services,
     start_selection,
@@ -322,6 +324,23 @@ class ProjectEngine:
         intent = self.intent()
         selection = ServiceSelection.resolve(self.spec, selected_services(self.spec, intent))
         required = selection.required
+        if not listing:
+            inactive = [
+                name for name, value in services.items() if value["phase"] in {"stopped", "failed"}
+            ]
+            try:
+                conflicts = self.backend.port_conflicts(self.spec, inactive)
+            except OSError, ValueError:
+                conflicts = {}  # Listener diagnostics are optional for a status query.
+            for name, (port, pid) in conflicts.items():
+                services[name]["diagnostics"].append(
+                    diagnostic(
+                        "service.port_in_use",
+                        service=name,
+                        stage="start",
+                        evidence={"port": port, "pid": pid},
+                    )
+                )
         for name, value in services.items():
             value["required"] = name in required
         workers = {name: phases[name] for name in known if name.startswith("__")}
@@ -619,14 +638,14 @@ class ProjectEngine:
     ) -> None:
         from ..progress import stage
         from .build_freshness import build_inputs
-        from .impact import maintenance_services
 
         self._validate_plan(plan)
         self.backend.ensure_project_dirs()
         state = self.state()
         recovery = state.get("recovery") or {}
         affected = maintenance_services(plan, state) if preserve_watch and not structural else None
-        active = tuple(dict.fromkeys([*self._active(), *recovery.get("restore_workers", [])]))
+        running = self._active()
+        active = tuple(dict.fromkeys([*running, *recovery.get("restore_workers", [])]))
         if affected is not None:
             active = tuple(name for name in active if name in affected)
         # A declaration change can remove the policy itself. Protect the running
@@ -635,6 +654,10 @@ class ProjectEngine:
         for name in active:
             if previous.get(name, {}).get("restart_artifact") and self.backend.active(name):
                 raise ProjectError(message("close {name} before project preparation", name=name))
+        # Check before stopping healthy peers or touching dependency trees.
+        # Recovery targets are only desired workers, not evidence of ownership.
+        preparing = preparation_services(plan, structural=structural, affected=affected)
+        require_free_ports(self.backend, plan.spec, (n for n in preparing if n not in running))
         completed = []
         revision = plan.revision
         self.save(
@@ -659,6 +682,8 @@ class ProjectEngine:
         try:
             self._check_intent(intent_token)
             self._stop(tuple(name for name in active if not (preserve_watch and name == "__watch")))
+            if active:
+                require_free_ports(self.backend, plan.spec, preparing)
             self._set_spec(plan.spec)
             if revision != fingerprint(self.binding, spec=self.spec):
                 raise ProjectError(message("project declarations changed during prepare"))
@@ -692,6 +717,7 @@ class ProjectEngine:
             if revision != fingerprint(self.binding, spec=self.spec):
                 raise ProjectError(message("project declarations changed during prepare"))
             if plan.resolution_tasks:
+                require_free_ports(self.backend, self.spec, preparing)
                 with stage("Resolve dependency and lockfile changes"):
                     revision = self._resolve_dependencies(plan, revision, intent_token)
             with stage("Prepare service artifacts"):
@@ -709,6 +735,8 @@ class ProjectEngine:
                 )
             for name in selected:
                 self._check_intent(intent_token)
+                # Custom commands can replace dependencies without a declared manager.
+                require_free_ports(self.backend, self.spec, preparing)
                 self.recovery_stage("prepare", task=name)
                 with stage("Run dependency/build task: {task}", task=name):
                     self.executor.task(
@@ -898,9 +926,16 @@ class ProjectEngine:
                 )
             )
             affected = dependents(plan.spec, selected) if targeted else None
-            if targeted and not self._needs_preparation(plan):
+            needs_preparation = self._needs_preparation(plan)
+            if targeted and not needs_preparation:
                 # Do not wait on unrelated unhealthy services during a scoped restart.
                 active = tuple(name for name in active if name in affected)
+            # A targeted restart can retain live upstream workers outside its
+            # restart set. Check the full worker inventory before changing intent.
+            checking = plan.spec.required_services(names)
+            if needs_preparation:
+                checking = tuple(dict.fromkeys([*checking, *preparation_services(plan)]))
+            require_free_ports(self.backend, plan.spec, (n for n in checking if n not in workers))
             intent = self.set_intent(running=True, selected=desired, expected=previous)
             token = intent["token"]
             if whole_restart:
@@ -1003,6 +1038,11 @@ class ProjectEngine:
             intent = self.intent()
             token = intent.get("token")
             running = self._active()
+            if kind == "branch":
+                preparing = preparation_services(plan, structural=True)
+                require_free_ports(
+                    self.backend, self.spec, (n for n in preparing if n not in running)
+                )
             active = tuple(
                 dict.fromkeys(
                     [
@@ -1062,6 +1102,9 @@ class ProjectEngine:
                 inputs_before = build_inputs(self.spec, self.binding, self.executor)
                 self.backend.sync(self.spec)
                 if kind == "branch":
+                    # Protected live builds deliberately retain the current generation.
+                    if delayed:
+                        preparing = tuple(n for n in preparing if n not in running)
                     selected = tuple(
                         dict.fromkeys(
                             [*plan.tasks, *[item.structural_task for item in self.spec.builds]]
@@ -1078,6 +1121,8 @@ class ProjectEngine:
                 names = self.spec.task_order(selected)
                 for name in names:
                     task = self.spec.tasks[name]
+                    if kind == "branch":
+                        require_free_ports(self.backend, self.spec, preparing)
                     self.recovery_stage("build", task=name)
                     self.executor.task(
                         clean_venv_task(task, self.binding.workspace) if kind == "branch" else task

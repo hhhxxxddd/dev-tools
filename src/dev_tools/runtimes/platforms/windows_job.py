@@ -9,6 +9,8 @@ See https://learn.microsoft.com/windows/win32/procthread/job-objects.
 from __future__ import annotations
 
 import ctypes
+import os
+import time
 from ctypes import wintypes
 from pathlib import Path
 
@@ -16,6 +18,65 @@ from ...i18n import message
 from ...projects.models import ProjectError
 
 _job = None
+
+
+def drain_worker_job() -> None:
+    """Finish the previous launch before a long-lived worker retries its command.
+
+    The worker itself owns the job, so terminating the whole job would also
+    terminate the retry loop. A wrapper may have exited before its children.
+    """
+    if not _job:
+        return
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle, word = wintypes.HANDLE, wintypes.DWORD
+    kernel.QueryInformationJobObject.argtypes = [
+        handle,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        word,
+        ctypes.POINTER(word),
+    ]
+    kernel.OpenProcess.argtypes = [word, wintypes.BOOL, word]
+    kernel.OpenProcess.restype = handle
+    kernel.IsProcessInJob.argtypes = [handle, handle, ctypes.POINTER(wintypes.BOOL)]
+    kernel.TerminateProcess.argtypes = [handle, word]
+    kernel.CloseHandle.argtypes = [handle]
+    deadline = time.monotonic() + 5
+    capacity = 32
+    while time.monotonic() < deadline:
+        # JobObjectBasicProcessIdList: two DWORD counts followed by ULONG_PTRs.
+        data = ctypes.create_string_buffer(8 + capacity * ctypes.sizeof(ctypes.c_size_t))
+        if not kernel.QueryInformationJobObject(_job, 3, data, len(data), None):
+            code = ctypes.get_last_error()
+            if code == 234 and capacity < 65536:  # ERROR_MORE_DATA
+                capacity *= 2
+                continue
+            raise ctypes.WinError(code)
+        count = word.from_buffer(data, 4).value
+        pids = set((ctypes.c_size_t * count).from_buffer(data, 8)) - {os.getpid()}
+        if not pids:
+            return
+        for pid in pids:
+            process = kernel.OpenProcess(0x1001, False, pid)  # QUERY_LIMITED | TERMINATE
+            if not process:
+                if ctypes.get_last_error() == 87:  # already gone
+                    continue
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                # A PID can be reused between enumeration and OpenProcess.
+                # Check the exact job and terminate through the same handle.
+                member = wintypes.BOOL()
+                if not kernel.IsProcessInJob(process, _job, ctypes.byref(member)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                if not member or kernel.TerminateProcess(process, 1):
+                    continue
+                if ctypes.get_last_error() != 5:  # may already be terminating
+                    raise ctypes.WinError(ctypes.get_last_error())
+            finally:
+                kernel.CloseHandle(process)
+        time.sleep(0.025)
+    raise ProjectError(message("Windows worker descendants did not exit; retry cancelled"))
 
 
 def close_window(artifact: Path) -> bool:

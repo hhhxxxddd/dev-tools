@@ -53,6 +53,7 @@ FIELDS = {
     "http_status",
     "exit_code",
     "port",
+    "pid",
     "task",
     "check",
     "stage",
@@ -120,6 +121,8 @@ def describe(value):
     evidence["message"] = "?"
     evidence.update(value.get("evidence", {}))
     text = t(MESSAGES.get(value["code"], MESSAGES["operation.failed"]), **evidence)
+    if value["code"] == "service.port_in_use" and value.get("evidence", {}).get("pid"):
+        text += f" (PID {evidence['pid']})"
     if (
         value["code"] == "access.unavailable"
         and type(value.get("evidence", {}).get("http_status")) is int
@@ -158,13 +161,16 @@ def error_diagnostics(error=None, *, detail=None):
         source, parameters = detail.get("source", ""), detail.get("parameters", {})
     parameters = parameters if isinstance(parameters, dict) else {}
     name = parameters.get("name")
-    if source == "service {name}: TCP port {tcp} is already listening":
+    if source in {
+        "service {name}: TCP port {tcp} is already listening",
+        "service {name}: port {tcp} is in use by PID {pid}; verify the owner before retrying",
+    }:
         return [
             diagnostic(
                 "service.port_in_use",
                 service=name,
                 stage="start",
-                evidence={"port": parameters.get("tcp")},
+                evidence={"port": parameters.get("tcp"), "pid": parameters.get("pid")},
             )
         ]
     if source == "another project operation is in progress":

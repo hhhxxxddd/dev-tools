@@ -1,4 +1,6 @@
 {
+  "Windows worker descendants did not exit; retry cancelled": "Windows 工作进程的子进程未退出，已取消重试",
+  "service {name}: port {tcp} is in use by PID {pid}; verify the owner before retrying": "服务 {name} 的端口 {tcp} 由 PID {pid} 监听，请确认进程归属并释放端口后重试",
   "unsafe project runtime directory: {path}": "不安全的项目运行目录：{path}",
   "service {key}: ready_file requires a process and a boolean": "服务 {key} 的 ready_file 必须为布尔值且仅适用于 process",
   "service {name} exited before confirming readiness": "服务 {name} 尚未确认就绪便已退出",
